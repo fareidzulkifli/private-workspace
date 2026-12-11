@@ -201,6 +201,9 @@ func (r *Repository) DeleteMonth(ctx context.Context, monthKey string) error {
 	if err != nil {
 		return err
 	}
+	if err := r.ensureMonthOpen(ctx, month.ID); err != nil {
+		return err
+	}
 	result, err := r.db.ExecContext(ctx, `DELETE FROM wallet_months WHERE id = ?`, month.ID)
 	if err != nil {
 		return fmt.Errorf("delete wallet month: %w", err)

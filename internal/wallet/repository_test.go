@@ -593,6 +593,15 @@ func TestMonthBookAndDeleteMonthCascade(t *testing.T) {
 		t.Fatalf("month book totals = %#v", row)
 	}
 
+	if err := repo.DeleteMonth(ctx, "2026-05"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("delete closed month err = %v, want ErrConflict", err)
+	}
+	if _, err := repo.GetMonth(ctx, "2026-05"); err != nil {
+		t.Fatalf("closed month should survive refused delete: %v", err)
+	}
+	if _, err := repo.ReopenMonth(ctx, "2026-05"); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.DeleteMonth(ctx, "2026-05"); err != nil {
 		t.Fatal(err)
 	}
