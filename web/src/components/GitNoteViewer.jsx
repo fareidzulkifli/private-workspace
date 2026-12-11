@@ -362,20 +362,34 @@ export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisi
     setError(null)
     setActiveSheet(0)
 
+    // Ignore results from a previous file once the selection has changed.
+    let cancelled = false
+    const controller = new AbortController()
+    const cleanup = () => {
+      cancelled = true
+      controller.abort()
+    }
+
     if (isText) {
-      fetch(rawUrl)
+      fetch(rawUrl, { signal: controller.signal })
         .then(r => {
           if (!r.ok) throw new Error(`Failed to load file (${r.status})`)
           return r.text()
         })
-        .then(text => setContent(text))
-        .catch(err => setError(err.message))
-        .finally(() => setLoading(false))
-      return
+        .then(text => {
+          if (!cancelled) setContent(text)
+        })
+        .catch(err => {
+          if (!cancelled) setError(err.message)
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false)
+        })
+      return cleanup
     }
 
     if (isDocx || isExcel) {
-      fetch(rawUrl)
+      fetch(rawUrl, { signal: controller.signal })
         .then(r => {
           if (!r.ok) throw new Error(`Failed to load file (${r.status})`)
           return r.arrayBuffer()
@@ -384,7 +398,7 @@ export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisi
           if (isDocx) {
             const mammoth = await loadMammoth()
             const result = await mammoth.convertToHtml({ arrayBuffer: buffer })
-            setRendered({ type: 'docx', html: sanitizeGeneratedPreviewHtml(result.value) })
+            if (!cancelled) setRendered({ type: 'docx', html: sanitizeGeneratedPreviewHtml(result.value) })
           } else {
             const mod = await import('xlsx')
             const XLSX = mod.default || mod
@@ -393,12 +407,16 @@ export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisi
               name,
               html: sanitizeGeneratedPreviewHtml(XLSX.utils.sheet_to_html(wb.Sheets[name])),
             }))
-            setRendered({ type: 'excel', sheets })
+            if (!cancelled) setRendered({ type: 'excel', sheets })
           }
         })
-        .catch(err => setError(err.message))
-        .finally(() => setLoading(false))
-      return
+        .catch(err => {
+          if (!cancelled) setError(err.message)
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false)
+        })
+      return cleanup
     }
 
     // Unknown binary — nothing to render
