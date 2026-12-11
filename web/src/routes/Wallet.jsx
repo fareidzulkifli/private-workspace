@@ -2782,9 +2782,15 @@ export default function WalletRoute() {
   }, [summary, activeAllocations, unsortedCategory, quickCategoryOptions])
 
   useEffect(() => {
-    if (!summary || !isReview) return
+    if (!isReview) return
+    // Keep the selection only if it belongs to the current month's allocations.
+    const allocations = summary?.allocations || []
     const workExpense = activeAllocations.find(allocation => allocation.name.toLowerCase() === 'work expense')
-    setDetailAllocationId(prev => prev || workExpense?.id || activeAllocations[0]?.id || '')
+    setDetailAllocationId(prev => (
+      allocations.some(allocation => allocation.id === prev)
+        ? prev
+        : workExpense?.id || activeAllocations[0]?.id || ''
+    ))
   }, [summary, isReview, activeAllocations])
 
   const loadReview = useCallback(async () => {
@@ -2815,6 +2821,7 @@ export default function WalletRoute() {
 
   const loadAllocationDetail = useCallback(async () => {
     const seq = ++allocationDetailSeqRef.current
+    if (!detailAllocationId) setAllocationDetail(null)
     if (!isReview || !detailAllocationId) return
     setError(null)
     try {
