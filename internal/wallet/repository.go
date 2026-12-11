@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"private-workspace/internal/db"
 	"private-workspace/internal/shared"
@@ -162,13 +161,19 @@ func (r *Repository) UpdateMonth(ctx context.Context, monthKey string, patch map
 		return Month{}, err
 	}
 	if current.Status == "closed" {
-		return Month{}, errors.New("wallet month is closed")
+		return Month{}, errMonthClosed()
 	}
 	if raw, ok := patch["opening_balance_cents"]; ok {
+		previousOpening := current.OpeningBalanceCents
 		current.OpeningBalanceCents, err = parsePatchInt64(raw, "opening_balance_cents")
 		if err != nil {
 			return Month{}, err
 		}
+		// wallet_balance_cents is derived from the opening balance plus every
+		// ledger write (see CreateMonth), so an opening correction moves the
+		// wallet balance by the same delta and leaves variance unchanged. An
+		// explicit wallet_balance_cents in the same patch overrides this.
+		current.WalletBalanceCents += current.OpeningBalanceCents - previousOpening
 	}
 	if raw, ok := patch["wallet_balance_cents"]; ok {
 		current.WalletBalanceCents, err = parsePatchInt64(raw, "wallet_balance_cents")
@@ -193,6 +198,9 @@ func (r *Repository) UpdateMonth(ctx context.Context, monthKey string, patch map
 func (r *Repository) DeleteMonth(ctx context.Context, monthKey string) error {
 	month, err := r.GetMonth(ctx, monthKey)
 	if err != nil {
+		return err
+	}
+	if err := r.ensureMonthOpen(ctx, month.ID); err != nil {
 		return err
 	}
 	result, err := r.db.ExecContext(ctx, `DELETE FROM wallet_months WHERE id = ?`, month.ID)
@@ -235,14 +243,14 @@ func (r *Repository) CreateIncome(ctx context.Context, monthKey string, req Crea
 		return IncomeItem{}, err
 	}
 	if month.Status == "closed" {
-		return IncomeItem{}, errors.New("wallet month is closed")
+		return IncomeItem{}, errMonthClosed()
 	}
 	name, err := normalizeRequiredName(req.Name, "Income name")
 	if err != nil {
 		return IncomeItem{}, err
 	}
 	if req.AmountCents < 0 {
-		return IncomeItem{}, errors.New("income amount must be zero or greater")
+		return IncomeItem{}, validationError("income amount must be zero or greater")
 	}
 	receivedDate := optionalStringPtr(req.ReceivedDate)
 	if receivedDate != nil {
@@ -303,7 +311,7 @@ func (r *Repository) UpdateIncome(ctx context.Context, id string, patch map[stri
 	if raw, ok := patch["name"]; ok {
 		current.Name, err = shared.ParseRequiredString(raw)
 		if err != nil || current.Name == "" {
-			return IncomeItem{}, errors.New("Income name is required")
+			return IncomeItem{}, validationError("Income name is required")
 		}
 	}
 	if raw, ok := patch["amount_cents"]; ok {
@@ -312,7 +320,7 @@ func (r *Repository) UpdateIncome(ctx context.Context, id string, patch map[stri
 			return IncomeItem{}, err
 		}
 		if current.AmountCents < 0 {
-			return IncomeItem{}, errors.New("income amount must be zero or greater")
+			return IncomeItem{}, validationError("income amount must be zero or greater")
 		}
 	}
 	if raw, ok := patch["received_date"]; ok {
@@ -392,14 +400,14 @@ func (r *Repository) CreateAllocation(ctx context.Context, monthKey string, req 
 		return Allocation{}, err
 	}
 	if month.Status == "closed" {
-		return Allocation{}, errors.New("wallet month is closed")
+		return Allocation{}, errMonthClosed()
 	}
 	name, err := normalizeRequiredName(req.Name, "Allocation name")
 	if err != nil {
 		return Allocation{}, err
 	}
 	if req.BudgetedCents < 0 {
-		return Allocation{}, errors.New("allocation budget must be zero or greater")
+		return Allocation{}, validationError("allocation budget must be zero or greater")
 	}
 	active := true
 	if req.Active != nil {
@@ -463,7 +471,7 @@ func (r *Repository) UpdateAllocation(ctx context.Context, id string, patch map[
 	if raw, ok := patch["name"]; ok {
 		current.Name, err = shared.ParseRequiredString(raw)
 		if err != nil || current.Name == "" {
-			return Allocation{}, errors.New("Allocation name is required")
+			return Allocation{}, validationError("Allocation name is required")
 		}
 	}
 	if raw, ok := patch["budgeted_cents"]; ok {
@@ -472,7 +480,7 @@ func (r *Repository) UpdateAllocation(ctx context.Context, id string, patch map[
 			return Allocation{}, err
 		}
 		if current.BudgetedCents < 0 {
-			return Allocation{}, errors.New("allocation budget must be zero or greater")
+			return Allocation{}, validationError("allocation budget must be zero or greater")
 		}
 	}
 	if raw, ok := patch["type"]; ok {
@@ -523,7 +531,26 @@ func (r *Repository) DeleteAllocation(ctx context.Context, id string) error {
 	if err := r.ensureMonthOpen(ctx, allocation.MonthID); err != nil {
 		return err
 	}
-	return deleteByID(ctx, r.db, "wallet_allocations", id)
+	// wallet_transactions.allocation_id cascades on delete, which would drop
+	// ledger rows (including split children whose parent lives elsewhere)
+	// without reversing wallet_balance_cents. Refuse instead.
+	return r.db.Tx(ctx, func(tx *sql.Tx) error {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM wallet_transactions WHERE allocation_id = ?`, id).Scan(&count); err != nil {
+			return fmt.Errorf("check wallet allocation transactions: %w", err)
+		}
+		if count > 0 {
+			return conflictError("allocation has transactions; move or delete them first")
+		}
+		result, err := tx.ExecContext(ctx, `DELETE FROM wallet_allocations WHERE id = ?`, id)
+		if err != nil {
+			return fmt.Errorf("delete wallet_allocations: %w", err)
+		}
+		if ok, err := shared.QuerySingleResult(result); err == nil && !ok {
+			return shared.ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (r *Repository) CreateTransaction(ctx context.Context, monthKey string, req CreateTransactionRequest) (Transaction, error) {
@@ -532,7 +559,7 @@ func (r *Repository) CreateTransaction(ctx context.Context, monthKey string, req
 		return Transaction{}, err
 	}
 	if month.Status == "closed" {
-		return Transaction{}, errors.New("wallet month is closed")
+		return Transaction{}, errMonthClosed()
 	}
 	if err := r.ensureAllocationBelongsToMonth(ctx, req.AllocationID, month.ID); err != nil {
 		return Transaction{}, err
@@ -545,13 +572,13 @@ func (r *Repository) CreateTransaction(ctx context.Context, monthKey string, req
 		return Transaction{}, err
 	}
 	if req.AmountCents <= 0 {
-		return Transaction{}, errors.New("transaction amount must be greater than zero")
+		return Transaction{}, validationError("transaction amount must be greater than zero")
 	}
 	date := strings.TrimSpace(req.Date)
 	if date == "" {
-		date = time.Now().Format("2006-01-02")
+		date = defaultDateForMonth(month.Month)
 	}
-	date, err = validateDate(date, "date")
+	date, err = validateDateInMonth(date, month.Month, "date")
 	if err != nil {
 		return Transaction{}, err
 	}
@@ -594,23 +621,28 @@ func (r *Repository) UpdateTransaction(ctx context.Context, id string, patch map
 		return Transaction{}, err
 	}
 	previousAmount := current.AmountCents
-	balanceRelevant := (current.Kind == "spend" || current.Kind == "income") && current.ParentTransactionID == nil
-	if balanceRelevant {
-		hasChildren, err := r.transactionHasSplitChildren(ctx, current.ID)
+	hasChildren := false
+	if current.ParentTransactionID == nil {
+		hasChildren, err = r.transactionHasSplitChildren(ctx, current.ID)
 		if err != nil {
 			return Transaction{}, err
 		}
-		balanceRelevant = !hasChildren
 	}
-	if current.ParentTransactionID != nil {
-		if _, amountPatch := patch["amount_cents"]; amountPatch {
-			return Transaction{}, errors.New("split detail amount cannot be edited")
+	balanceRelevant := (current.Kind == "spend" || current.Kind == "income") && current.ParentTransactionID == nil && !hasChildren
+	if _, amountPatch := patch["amount_cents"]; amountPatch {
+		if current.ParentTransactionID != nil {
+			return Transaction{}, validationError("split detail amount cannot be edited")
+		}
+		if hasChildren {
+			// Split children must always sum to the parent amount, and the
+			// parent is hidden from totals, so its amount is frozen.
+			return Transaction{}, validationError("split transaction amount cannot be edited")
 		}
 	}
 	if raw, ok := patch["allocation_id"]; ok {
 		current.AllocationID, err = shared.ParseRequiredString(raw)
 		if err != nil || current.AllocationID == "" {
-			return Transaction{}, errors.New("allocation_id is required")
+			return Transaction{}, validationError("allocation_id is required")
 		}
 		if err := r.ensureAllocationBelongsToMonth(ctx, current.AllocationID, current.MonthID); err != nil {
 			return Transaction{}, err
@@ -619,7 +651,7 @@ func (r *Repository) UpdateTransaction(ctx context.Context, id string, patch map
 	if raw, ok := patch["category_id"]; ok {
 		current.CategoryID, err = shared.ParseRequiredString(raw)
 		if err != nil || current.CategoryID == "" {
-			return Transaction{}, errors.New("category_id is required")
+			return Transaction{}, validationError("category_id is required")
 		}
 		if err := r.ensureCategoryExists(ctx, current.CategoryID); err != nil {
 			return Transaction{}, err
@@ -630,7 +662,11 @@ func (r *Repository) UpdateTransaction(ctx context.Context, id string, patch map
 		if err != nil {
 			return Transaction{}, err
 		}
-		current.Date, err = validateDate(current.Date, "date")
+		monthKey, err := r.monthKeyByID(ctx, current.MonthID)
+		if err != nil {
+			return Transaction{}, err
+		}
+		current.Date, err = validateDateInMonth(current.Date, monthKey, "date")
 		if err != nil {
 			return Transaction{}, err
 		}
@@ -641,7 +677,7 @@ func (r *Repository) UpdateTransaction(ctx context.Context, id string, patch map
 			return Transaction{}, err
 		}
 		if current.AmountCents <= 0 {
-			return Transaction{}, errors.New("transaction amount must be greater than zero")
+			return Transaction{}, validationError("transaction amount must be greater than zero")
 		}
 	}
 	if raw, ok := patch["note"]; ok {
@@ -689,7 +725,7 @@ func (r *Repository) DeleteTransaction(ctx context.Context, id string) error {
 		return err
 	}
 	if current.ParentTransactionID != nil {
-		return errors.New("split detail cannot be deleted directly")
+		return validationError("split detail cannot be deleted directly")
 	}
 	now := shared.Now()
 	return r.db.Tx(ctx, func(tx *sql.Tx) error {
@@ -759,14 +795,14 @@ func transactionDeleteBalanceDelta(kind string, amount int64) int64 {
 func (r *Repository) ensureAllocationBelongsToMonth(ctx context.Context, allocationID string, monthID string) error {
 	allocationID = strings.TrimSpace(allocationID)
 	if allocationID == "" {
-		return errors.New("allocation_id is required")
+		return validationError("allocation_id is required")
 	}
 	var count int
 	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM wallet_allocations WHERE id = ? AND month_id = ?`, allocationID, monthID).Scan(&count); err != nil {
 		return fmt.Errorf("check wallet allocation: %w", err)
 	}
 	if count == 0 {
-		return errors.New("allocation does not belong to this wallet month")
+		return validationError("allocation does not belong to this wallet month")
 	}
 	return nil
 }
@@ -777,7 +813,7 @@ func (r *Repository) ensureCategoryExists(ctx context.Context, categoryID string
 		return fmt.Errorf("check wallet category: %w", err)
 	}
 	if count == 0 {
-		return errors.New("category does not exist")
+		return validationError("category does not exist")
 	}
 	return nil
 }
@@ -785,16 +821,27 @@ func (r *Repository) ensureCategoryExists(ctx context.Context, categoryID string
 func (r *Repository) ensureAllocationTemplateExists(ctx context.Context, templateID string) error {
 	templateID = strings.TrimSpace(templateID)
 	if templateID == "" {
-		return errors.New("template_id is required")
+		return validationError("template_id is required")
 	}
 	var count int
 	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM wallet_allocation_templates WHERE id = ?`, templateID).Scan(&count); err != nil {
 		return fmt.Errorf("check wallet allocation template: %w", err)
 	}
 	if count == 0 {
-		return errors.New("allocation template does not exist")
+		return validationError("allocation template does not exist")
 	}
 	return nil
+}
+
+func (r *Repository) monthKeyByID(ctx context.Context, monthID string) (string, error) {
+	var monthKey string
+	if err := r.db.QueryRowContext(ctx, `SELECT month FROM wallet_months WHERE id = ?`, monthID).Scan(&monthKey); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", shared.ErrNotFound
+		}
+		return "", fmt.Errorf("get wallet month key: %w", err)
+	}
+	return monthKey, nil
 }
 
 func (r *Repository) ensureMonthOpen(ctx context.Context, monthID string) error {
@@ -806,7 +853,7 @@ func (r *Repository) ensureMonthOpen(ctx context.Context, monthID string) error 
 		return fmt.Errorf("check wallet month status: %w", err)
 	}
 	if status == "closed" {
-		return errors.New("wallet month is closed")
+		return errMonthClosed()
 	}
 	return nil
 }

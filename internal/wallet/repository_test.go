@@ -2,9 +2,19 @@ package wallet
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"private-workspace/internal/db"
 )
@@ -585,6 +595,15 @@ func TestMonthBookAndDeleteMonthCascade(t *testing.T) {
 		t.Fatalf("month book totals = %#v", row)
 	}
 
+	if err := repo.DeleteMonth(ctx, "2026-05"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("delete closed month err = %v, want ErrConflict", err)
+	}
+	if _, err := repo.GetMonth(ctx, "2026-05"); err != nil {
+		t.Fatalf("closed month should survive refused delete: %v", err)
+	}
+	if _, err := repo.ReopenMonth(ctx, "2026-05"); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.DeleteMonth(ctx, "2026-05"); err != nil {
 		t.Fatal(err)
 	}
@@ -776,6 +795,523 @@ func TestAllocationDetailEditsUpdateSummary(t *testing.T) {
 	}
 	if len(detail.Allocation.DefaultCategories) != 1 || detail.Allocation.DefaultCategories[0].ID != "wallet-category-office-supplies" {
 		t.Fatalf("allocation defaults = %#v", detail.Allocation.DefaultCategories)
+	}
+}
+
+func TestDeleteAllocationRefusesWhenTransactionsReferenceIt(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{
+		Month: "2026-05",
+		IncomeItems: []MonthPreviewIncomeItemRequest{{
+			Name: "Salary", AmountCents: 500000, AppliesToMonth: "2026-05",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Work", BudgetedCents: 50000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	food, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Food", BudgetedCents: 30000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Empty", BudgetedCents: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 5000, Date: "2026-05-10"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SplitTransaction(ctx, parent.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AllocationID: work.ID, AmountCents: 2000},
+		{AllocationID: food.ID, AmountCents: 3000},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	before := mustSummary(t, repo, ctx, "2026-05")
+
+	for _, allocation := range []Allocation{work, food} {
+		err := repo.DeleteAllocation(ctx, allocation.ID)
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("delete %s allocation err = %v, want ErrConflict", allocation.Name, err)
+		}
+	}
+	assertCount(t, repo, "wallet_transactions", "parent_transaction_id", parent.ID, 2)
+	after := mustSummary(t, repo, ctx, "2026-05")
+	if after.WalletBalanceCents != before.WalletBalanceCents || after.VarianceCents != 0 || after.SpendingTotalCents != 5000 {
+		t.Fatalf("summary changed by refused delete: before=%#v after=%#v", before, after)
+	}
+
+	if err := repo.DeleteAllocation(ctx, empty.ID); err != nil {
+		t.Fatalf("delete empty allocation: %v", err)
+	}
+	if err := repo.DeleteTransaction(ctx, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteAllocation(ctx, food.ID); err != nil {
+		t.Fatalf("delete food allocation after removing transactions: %v", err)
+	}
+	if summary := mustSummary(t, repo, ctx, "2026-05"); summary.VarianceCents != 0 || summary.WalletBalanceCents != 500000 {
+		t.Fatalf("summary after cleanup = %#v", summary)
+	}
+}
+
+func TestCarryForwardIgnoresSplitParentOnceSplit(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	settings, err := repo.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emergency := allocationTemplateByName(t, settings.AllocationTemplates, "Emergency Fund")
+	if _, err := repo.UpdateAllocationTemplate(ctx, emergency.ID, rawPatch(map[string]any{
+		"default_amount_cents": 10000,
+		"carry_forward":        true,
+		"active":               true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", UseTemplates: true, CarryForward: true}); err != nil {
+		t.Fatal(err)
+	}
+	may := mustSummary(t, repo, ctx, "2026-05")
+	emergencyAllocation := allocationByName(t, may.Allocations, "Emergency Fund")
+
+	juneRequest := CreateMonthRequest{Month: "2026-06", UseTemplates: true, CarryForward: true}
+	preview, err := repo.PreviewMonth(ctx, juneRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := allocationByNameRaw(t, preview.Allocations, "Emergency Fund").BudgetedCents; got != 20000 {
+		t.Fatalf("june emergency preview without transactions = %d, want 20000", got)
+	}
+
+	misc, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Misc", BudgetedCents: 5000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{
+		AllocationID: emergencyAllocation.ID,
+		Date:         "2026-05-15",
+		AmountCents:  2500,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SplitTransaction(ctx, parent.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AllocationID: emergencyAllocation.ID, AmountCents: 1000},
+		{AllocationID: misc.ID, AmountCents: 1500},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	preview, err = repo.PreviewMonth(ctx, juneRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := allocationByNameRaw(t, preview.Allocations, "Emergency Fund").BudgetedCents; got != 19000 {
+		t.Fatalf("june emergency preview after split = %d, want 19000 (10000 default + 9000 remaining)", got)
+	}
+}
+
+func TestBalanceUpdateClearsVarianceAndRecordsAppliedDifference(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateIncome(ctx, "2026-05", CreateIncomeRequest{Name: "Salary", AmountCents: 500000, AppliesToMonth: "2026-05"}); err != nil {
+		t.Fatal(err)
+	}
+	month, err := repo.UpdateMonth(ctx, "2026-05", rawPatch(map[string]any{"opening_balance_cents": 10000}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Opening is part of the derived wallet balance, so editing it shifts the
+	// wallet by the same delta and keeps variance unchanged.
+	if month.OpeningBalanceCents != 10000 || month.WalletBalanceCents != 510000 {
+		t.Fatalf("month after opening edit = %#v", month)
+	}
+	if summary := mustSummary(t, repo, ctx, "2026-05"); summary.ExpectedBalanceCents != 510000 || summary.VarianceCents != 0 {
+		t.Fatalf("summary after opening edit = %#v", summary)
+	}
+
+	assertBalanceUpdateClearsVariance := func(newBalance int64) {
+		t.Helper()
+		result, err := repo.CreateBalanceUpdate(ctx, "2026-05", CreateBalanceUpdateRequest{NewBalanceCents: newBalance})
+		if err != nil {
+			t.Fatal(err)
+		}
+		update := result.BalanceUpdate
+		if update.DifferenceCents != newBalance-update.ExpectedBalanceCents {
+			t.Fatalf("balance update difference = %#v", update)
+		}
+		var applied int64
+		if result.Transaction != nil {
+			applied = result.Transaction.AmountCents
+			if result.Transaction.Kind == "spend" {
+				applied = -applied
+			}
+		}
+		if applied != update.DifferenceCents {
+			t.Fatalf("ledger adjustment %d != recorded difference %d (transaction=%#v)", applied, update.DifferenceCents, result.Transaction)
+		}
+		summary := mustSummary(t, repo, ctx, "2026-05")
+		if summary.WalletBalanceCents != newBalance || summary.ExpectedBalanceCents != newBalance || summary.VarianceCents != 0 {
+			t.Fatalf("summary after balance update to %d = %#v", newBalance, summary)
+		}
+	}
+	assertBalanceUpdateClearsVariance(505000)
+
+	// A manual wallet override leaves variance; the next balance update must
+	// clear it rather than carry it forward.
+	if _, err := repo.UpdateMonth(ctx, "2026-05", rawPatch(map[string]any{"wallet_balance_cents": 495000})); err != nil {
+		t.Fatal(err)
+	}
+	if summary := mustSummary(t, repo, ctx, "2026-05"); summary.VarianceCents != -10000 {
+		t.Fatalf("variance after manual override = %#v", summary)
+	}
+	assertBalanceUpdateClearsVariance(500000)
+}
+
+func TestSplitParentAmountCannotBeEdited(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Work", BudgetedCents: 50000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 5000, Date: "2026-05-10"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	split, err := repo.SplitTransaction(ctx, parent.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AmountCents: 2000},
+		{AmountCents: 3000},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := mustSummary(t, repo, ctx, "2026-05")
+
+	if _, err := repo.UpdateTransaction(ctx, parent.ID, rawPatch(map[string]any{"amount_cents": 9000})); !errors.Is(err, ErrValidation) {
+		t.Fatalf("split parent amount edit err = %v, want validation error", err)
+	}
+	if _, err := repo.UpdateTransaction(ctx, split.Children[0].ID, rawPatch(map[string]any{"amount_cents": 2500})); !errors.Is(err, ErrValidation) {
+		t.Fatalf("split child amount edit err = %v, want validation error", err)
+	}
+	if updated, err := repo.UpdateTransaction(ctx, parent.ID, rawPatch(map[string]any{"note": "still editable"})); err != nil || updated.AmountCents != 5000 {
+		t.Fatalf("split parent note edit = %#v, %v", updated, err)
+	}
+	after := mustSummary(t, repo, ctx, "2026-05")
+	if after.WalletBalanceCents != before.WalletBalanceCents || after.SpendingTotalCents != 5000 || after.VarianceCents != 0 {
+		t.Fatalf("summary changed: before=%#v after=%#v", before, after)
+	}
+}
+
+func TestTransactionDatesMustFallInsideTheirMonth(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Work", BudgetedCents: 50000})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 100, Date: "2026-06-01"}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("create with out-of-month date err = %v, want validation error", err)
+	}
+	defaulted, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := defaultDateForMonth("2026-05"); defaulted.Date != want || !strings.HasPrefix(defaulted.Date, "2026-05-") {
+		t.Fatalf("defaulted date = %q, want %q", defaulted.Date, want)
+	}
+	if _, err := repo.UpdateTransaction(ctx, defaulted.ID, rawPatch(map[string]any{"date": "2026-04-30"})); !errors.Is(err, ErrValidation) {
+		t.Fatalf("update with out-of-month date err = %v, want validation error", err)
+	}
+	if updated, err := repo.UpdateTransaction(ctx, defaulted.ID, rawPatch(map[string]any{"date": "2026-05-20"})); err != nil || updated.Date != "2026-05-20" {
+		t.Fatalf("update with in-month date = %#v, %v", updated, err)
+	}
+	if _, err := repo.SplitTransaction(ctx, defaulted.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AmountCents: 400, Date: "2026-05-21"},
+		{AmountCents: 600, Date: "2026-07-01"},
+	}}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("split with out-of-month date err = %v, want validation error", err)
+	}
+	split, err := repo.SplitTransaction(ctx, defaulted.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AmountCents: 400, Date: "2026-05-21"},
+		{AmountCents: 600},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if split.Children[0].Date != "2026-05-20" && split.Children[1].Date != "2026-05-20" {
+		t.Fatalf("split child without date should inherit parent date: %#v", split.Children)
+	}
+
+	// Today's month defaults to today's local date.
+	today := time.Now()
+	currentKey := today.Format("2006-01")
+	if currentKey != "2026-05" {
+		if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: currentKey}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current, err := repo.CreateAllocation(ctx, currentKey, CreateAllocationRequest{Name: "Now", BudgetedCents: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transaction, err := repo.CreateTransaction(ctx, currentKey, CreateTransactionRequest{AllocationID: current.ID, AmountCents: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transaction.Date != today.Format("2006-01-02") {
+		t.Fatalf("current month default date = %q, want today %q", transaction.Date, today.Format("2006-01-02"))
+	}
+}
+
+func TestPatchRejectsNullForNonNullableFields(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Work", BudgetedCents: 50000, CarryForward: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transaction, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 1000, Date: "2026-05-10", Rounded: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullPatch := func(field string) map[string]json.RawMessage {
+		return map[string]json.RawMessage{field: json.RawMessage("null")}
+	}
+	expectNullRejected := func(name string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "cannot be null") {
+			t.Fatalf("%s: err = %v, want \"cannot be null\" validation error", name, err)
+		}
+	}
+	_, err = repo.UpdateMonth(ctx, "2026-05", nullPatch("opening_balance_cents"))
+	expectNullRejected("month opening", err)
+	_, err = repo.UpdateMonth(ctx, "2026-05", nullPatch("wallet_balance_cents"))
+	expectNullRejected("month wallet", err)
+	_, err = repo.UpdateAllocation(ctx, work.ID, nullPatch("budgeted_cents"))
+	expectNullRejected("allocation budget", err)
+	_, err = repo.UpdateAllocation(ctx, work.ID, nullPatch("carry_forward"))
+	expectNullRejected("allocation carry_forward", err)
+	_, err = repo.UpdateAllocation(ctx, work.ID, nullPatch("sort_order"))
+	expectNullRejected("allocation sort_order", err)
+	_, err = repo.UpdateTransaction(ctx, transaction.ID, nullPatch("amount_cents"))
+	expectNullRejected("transaction amount", err)
+	_, err = repo.UpdateTransaction(ctx, transaction.ID, nullPatch("rounded"))
+	expectNullRejected("transaction rounded", err)
+
+	summary := mustSummary(t, repo, ctx, "2026-05")
+	if summary.Month.OpeningBalanceCents != 100000 || summary.WalletBalanceCents != 99000 || summary.VarianceCents != 0 {
+		t.Fatalf("summary changed by rejected null patches = %#v", summary)
+	}
+
+	// Genuinely nullable fields still accept null.
+	updated, err := repo.UpdateTransaction(ctx, transaction.ID, nullPatch("note"))
+	if err != nil || updated.Note != nil {
+		t.Fatalf("null note = %#v, %v", updated, err)
+	}
+	settings, err := repo.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	salary := incomeTemplateByName(t, settings.IncomeTemplates, "Salary")
+	template, err := repo.UpdateIncomeTemplate(ctx, salary.ID, nullPatch("default_day"))
+	if err != nil || template.DefaultDay != nil {
+		t.Fatalf("null default_day = %#v, %v", template, err)
+	}
+}
+
+func TestReconciliationCategoryNeverClaimsUserAdjustmentCategory(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Simulate a database without the system category where the user owns a
+	// category called "Adjustment".
+	if _, err := repo.db.ExecContext(ctx, `DELETE FROM wallet_categories WHERE system_key = ?`, ReconciliationCategorySystemKey); err != nil {
+		t.Fatal(err)
+	}
+	userCategory, err := repo.CreateCategory(ctx, CreateCategoryRequest{Name: ReconciliationCategoryName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := repo.CreateBalanceUpdate(ctx, "2026-05", CreateBalanceUpdateRequest{NewBalanceCents: 100500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Transaction == nil || result.Transaction.CategoryID == userCategory.ID || result.Transaction.CategoryName != "Adjustment (system)" {
+		t.Fatalf("reconciliation transaction = %#v", result.Transaction)
+	}
+	stillUser, err := repo.GetCategory(ctx, userCategory.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillUser.SystemKey != nil || stillUser.Name != ReconciliationCategoryName {
+		t.Fatalf("user category was claimed: %#v", stillUser)
+	}
+	if _, err := repo.UpdateCategory(ctx, userCategory.ID, rawPatch(map[string]any{"sort_order": 5})); err != nil {
+		t.Fatalf("user Adjustment category should stay editable: %v", err)
+	}
+	// A second reconciliation reuses the system category.
+	again, err := repo.CreateBalanceUpdate(ctx, "2026-05", CreateBalanceUpdateRequest{NewBalanceCents: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Transaction == nil || again.Transaction.CategoryID != result.Transaction.CategoryID {
+		t.Fatalf("second reconciliation transaction = %#v", again.Transaction)
+	}
+}
+
+func TestMigration007KeepsUserAdjustmentCategory(t *testing.T) {
+	ctx := context.Background()
+	migrationsDir := t.TempDir()
+	files, err := filepath.Glob(filepath.Join("..", "..", "migrations", "*.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var migration007 string
+	for _, file := range files {
+		if strings.HasPrefix(filepath.Base(file), "007_") {
+			migration007 = file
+			continue
+		}
+		if filepath.Base(file) > "007" {
+			continue
+		}
+		copyFile(t, file, filepath.Join(migrationsDir, filepath.Base(file)))
+	}
+	if migration007 == "" {
+		t.Fatal("migration 007 not found")
+	}
+	dbPath := filepath.Join(t.TempDir(), "wallet.db")
+	open := func() *db.DB {
+		database, err := db.Open(ctx, db.Config{Path: dbPath, MigrationsDir: migrationsDir, AppEnv: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return database
+	}
+	database := open()
+	if _, err := database.ExecContext(ctx, `INSERT INTO wallet_categories (id, name, active, sort_order, created_at, updated_at)
+		VALUES ('user-adjustment', 'Adjustment', 1, 7, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	_ = database.Close()
+
+	copyFile(t, migration007, filepath.Join(migrationsDir, filepath.Base(migration007)))
+	database = open()
+	defer database.Close()
+	var userKey sql.NullString
+	var userSort int
+	if err := database.QueryRowContext(ctx, `SELECT system_key, sort_order FROM wallet_categories WHERE id = 'user-adjustment'`).Scan(&userKey, &userSort); err != nil {
+		t.Fatal(err)
+	}
+	if userKey.Valid || userSort != 7 {
+		t.Fatalf("user Adjustment category modified by migration: key=%v sort=%d", userKey, userSort)
+	}
+	var systemID, systemName string
+	if err := database.QueryRowContext(ctx, `SELECT id, name FROM wallet_categories WHERE system_key = ?`, ReconciliationCategorySystemKey).Scan(&systemID, &systemName); err != nil {
+		t.Fatal(err)
+	}
+	if systemID != ReconciliationCategoryID || systemName != "Adjustment (system)" {
+		t.Fatalf("system category = %s %q", systemID, systemName)
+	}
+}
+
+func copyFile(t *testing.T, from string, to string) {
+	t.Helper()
+	data, err := os.ReadFile(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(to, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteErrorMapsStatusCodes(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05"}); err != nil {
+		t.Fatal(err)
+	}
+	_, duplicateMonthErr := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05"})
+	_, invalidMonthErr := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-13"})
+	_, missingMonthErr := repo.GetMonth(ctx, "2026-01")
+	_, invalidPatchErr := repo.UpdateMonth(ctx, "2026-05", map[string]json.RawMessage{"opening_balance_cents": json.RawMessage(`"abc"`)})
+	if _, err := repo.CreateCategory(ctx, CreateCategoryRequest{Name: "Snacks"}); err != nil {
+		t.Fatal(err)
+	}
+	_, duplicateCategoryErr := repo.CreateCategory(ctx, CreateCategoryRequest{Name: "Snacks"})
+	if _, err := repo.CloseMonth(ctx, "2026-05"); err != nil {
+		t.Fatal(err)
+	}
+	_, closedMonthErr := repo.CreateIncome(ctx, "2026-05", CreateIncomeRequest{Name: "Salary", AmountCents: 100})
+
+	cases := []struct {
+		name    string
+		err     error
+		status  int
+		message string
+	}{
+		{"validation", invalidMonthErr, http.StatusBadRequest, "month must use YYYY-MM"},
+		{"patch type", invalidPatchErr, http.StatusBadRequest, "opening_balance_cents must be an integer"},
+		{"not found", missingMonthErr, http.StatusNotFound, ""},
+		{"duplicate month", duplicateMonthErr, http.StatusConflict, "wallet month already exists"},
+		{"closed month", closedMonthErr, http.StatusConflict, "wallet month is closed"},
+		{"unique constraint", duplicateCategoryErr, http.StatusConflict, "A wallet record with the same value already exists"},
+		{"foreign key", fmt.Errorf("delete wallet_categories: %w", errors.New("FOREIGN KEY constraint failed (787)")), http.StatusConflict, "This record is still in use by other wallet data"},
+		{"internal", fmt.Errorf("list wallet months: %w", errors.New("disk I/O error")), http.StatusInternalServerError, "Internal error"},
+	}
+	for _, tc := range cases {
+		if tc.err == nil {
+			t.Fatalf("%s: expected an error", tc.name)
+		}
+		rec := httptest.NewRecorder()
+		writeError(rec, httptest.NewRequest(http.MethodGet, "/api/wallet/months", nil), tc.err)
+		if rec.Code != tc.status {
+			t.Fatalf("%s: status = %d, want %d (body=%s)", tc.name, rec.Code, tc.status, rec.Body.String())
+		}
+		if tc.message != "" && !strings.Contains(rec.Body.String(), tc.message) {
+			t.Fatalf("%s: body = %s, want message %q", tc.name, rec.Body.String(), tc.message)
+		}
 	}
 }
 

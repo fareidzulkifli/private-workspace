@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -41,7 +40,7 @@ func (r *Repository) MonthlyReport(ctx context.Context, from string, to string) 
 		return nil, err
 	}
 	if from > to {
-		return nil, errors.New("from month must be before to month")
+		return nil, validationError("from month must be before to month")
 	}
 
 	rows, err := r.db.QueryContext(ctx, `SELECT id, month, opening_balance_cents, wallet_balance_cents,
