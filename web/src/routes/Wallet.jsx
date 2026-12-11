@@ -2685,15 +2685,17 @@ export default function WalletRoute() {
     }
   }, [balanceInput])
 
+  // A balance update books (actual - expected) as the adjustment, so afterwards
+  // expected == wallet == actual and the variance is cleared.
   const balanceDelta = useMemo(() => {
     if (!summary || parsedBalanceInputCents === null) return null
-    return parsedBalanceInputCents - summary.wallet_balance_cents
+    return parsedBalanceInputCents - summary.expected_balance_cents
   }, [parsedBalanceInputCents, summary])
 
   const projectedExpectedBalance = useMemo(() => {
-    if (!summary || balanceDelta === null) return null
-    return summary.expected_balance_cents + balanceDelta
-  }, [balanceDelta, summary])
+    if (!summary || parsedBalanceInputCents === null) return null
+    return parsedBalanceInputCents
+  }, [parsedBalanceInputCents, summary])
 
   const balanceChanged = useMemo(() => {
     if (!summary || parsedBalanceInputCents === null) return false
