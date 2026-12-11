@@ -462,3 +462,170 @@ func (f *fakeGitNoteClient) Raw(ctx context.Context, filePath string) (gitnote.R
 	}
 	return gitnote.RawFile{ContentType: gitnote.ContentType(normalized), Body: body}, nil
 }
+
+func TestMarkdownDependencyPathsIgnoreCodeAndComments(t *testing.T) {
+	allowed := map[string]string{
+		"plain image":             "![a](a.png)",
+		"after inline code":       "Text with `code` and ![b](b.png)",
+		"list continuation":       "- item\n\n    ![c](c.png)",
+		"blockquote":              "> ![q](q.png)",
+		"after closed fence":      "```js\nx\n```\n![after](after.png)",
+		"after fence in list":     "1. step\n   ```\n   code\n   ```\n   ![s](s.png)",
+		"lazy paragraph indent":   "para\n    ![lazy](lazy.png)",
+		"unmatched backtick":      "a ` b ![tick](tick.png)",
+		"html after comment":      "<!-- note -->\n<img src=\"html.png\">",
+		"reference outside code":  "![r][ref]\n\n[ref]: ref.png",
+		"escaped backtick":        "\\`![esc](esc.png)\\`",
+		"code span ends at blank": "`open\n\n![para](para.png) `",
+	}
+	for name, markdown := range allowed {
+		t.Run("allowed/"+name, func(t *testing.T) {
+			if got := markdownDependencyPaths("notes/private/doc.md", []byte(markdown)); len(got) != 1 {
+				t.Fatalf("dependencies = %v, want exactly one", got)
+			}
+		})
+	}
+
+	denied := map[string]string{
+		"backtick fence":         "```\n![x](../secret/a.png)\n```",
+		"tilde fence":            "~~~~\n![x](../secret/b.png)\n~~~~",
+		"shorter inner fence":    "````\n```\n![x](../secret/c.png)\n````",
+		"unclosed fence":         "```\n![x](../secret/d.png)",
+		"indented code":          "    ![x](../secret/e.png)",
+		"tab indented code":      "para\n\n\t![x](../secret/f.png)",
+		"code after heading":     "# H\n    ![x](../secret/g.png)",
+		"code after break":       "- - -\n\n    ![x](../secret/h.png)",
+		"inline code":            "inline `![x](../secret/i.png)` span",
+		"double backtick code":   "``double `tick` ![x](../secret/j.png)``",
+		"multiline code span":    "a `x\n![x](../secret/k.png)` b",
+		"html comment":           "<!-- ![x](../secret/l.png) -->",
+		"multiline html comment": "<!--\n<img src=\"../secret/m.png\">\n-->",
+		"unclosed html comment":  "<!-- ![x](../secret/n.png)",
+		"fence in blockquote":    "> ```\n> ![x](../secret/o.png)\n> ```",
+		"fence in list item":     "- ```\n  ![x](../secret/p.png)\n  ```",
+		"quoted fake closer":     "```\n> ```\n![x](../secret/q.png)\n```",
+		"reference use in code":  "`![x][r]`\n\n[r]: ../secret/r.png",
+		"wiki embed in code":     "```\n![[../secret/s.png]]\n```",
+		"crlf fence":             "```\r\n![x](../secret/t.png)\r\n```",
+		"indented code in list":  "- item\n\n      ![x](../secret/u.png)",
+		"list fence wrong close": "- a\n  ```\n```\n![x](../secret/v.png)\n```",
+	}
+	for name, markdown := range denied {
+		t.Run("denied/"+name, func(t *testing.T) {
+			if got := markdownDependencyPaths("notes/private/doc.md", []byte(markdown)); len(got) != 0 {
+				t.Fatalf("dependencies = %v, want none", got)
+			}
+		})
+	}
+}
+
+func TestPublicShareCodeBlockReferencesDoNotGrantAccess(t *testing.T) {
+	markdown := strings.Join([]string{
+		"# Doc",
+		"![Shown](../shared/photo.jpg)",
+		"```markdown",
+		"![Example](../secret/private.png)",
+		"```",
+		"Use `![x](../secret/inline.png)` to embed.",
+		"<!-- ![old](../secret/old.png) -->",
+	}, "\n")
+	client := &fakeGitNoteClient{
+		raw: map[string][]byte{
+			"notes/private/doc.md":     []byte(markdown),
+			"notes/shared/photo.jpg":   []byte("jpg"),
+			"notes/secret/private.png": []byte("private"),
+			"notes/secret/inline.png":  []byte("inline"),
+			"notes/secret/old.png":     []byte("old"),
+		},
+	}
+	repo, router, cleanup := newShareTestRouter(t, client, HandlerOptions{})
+	defer cleanup()
+	created, err := repo.CreateGitNoteShare(context.Background(), createRequest{PathPrefix: "notes/private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/share/gitnote/" + url.PathEscape(created.Token)
+	from := "&from=" + url.QueryEscape("notes/private/doc.md")
+
+	if rec := performShareRequest(router, http.MethodGet, base+"/raw?path="+url.QueryEscape("notes/shared/photo.jpg")+from); rec.Code != http.StatusOK {
+		t.Fatalf("rendered image status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, secret := range []string{"notes/secret/private.png", "notes/secret/inline.png", "notes/secret/old.png"} {
+		assertShareNotFound(t, performShareRequest(router, http.MethodGet, base+"/raw?path="+url.QueryEscape(secret)+from))
+	}
+
+	bundle := performShareRequest(router, http.MethodGet, base+"/download?path="+url.QueryEscape("notes/private/doc.md"))
+	if bundle.Code != http.StatusOK {
+		t.Fatalf("bundle status = %d body=%s", bundle.Code, bundle.Body.String())
+	}
+	entries := readZipEntries(t, bundle)
+	if _, ok := entries["notes/shared/photo.jpg"]; !ok {
+		t.Fatalf("bundle missing rendered image: %v", entries)
+	}
+	for name := range entries {
+		if strings.HasPrefix(name, "notes/secret/") {
+			t.Fatalf("bundle included code-only reference %q", name)
+		}
+	}
+}
+
+func TestPublicSharePercentEncodedMediaRefsDecodeOnce(t *testing.T) {
+	markdown := strings.Join([]string{
+		"![a](my%20image.png)",
+		"![b](<100% plan.png>)",
+		"![c](100%25%20done.png)",
+		"![d](double%2520encoded.png)",
+	}, "\n")
+	client := &fakeGitNoteClient{
+		raw: map[string][]byte{
+			"notes/doc.md":               []byte(markdown),
+			"notes/my image.png":         []byte("a"),
+			"notes/100% plan.png":        []byte("b"),
+			"notes/100% done.png":        []byte("c"),
+			"notes/double%20encoded.png": []byte("d"),
+			"notes/double encoded.png":   []byte("wrong"),
+		},
+	}
+	got := markdownDependencyPaths("notes/doc.md", []byte(markdown))
+	want := []string{"notes/my image.png", "notes/100% plan.png", "notes/100% done.png", "notes/double%20encoded.png"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("dependencies = %q, want %q", got, want)
+	}
+
+	repo, router, cleanup := newShareTestRouter(t, client, HandlerOptions{})
+	defer cleanup()
+	created, err := repo.CreateGitNoteShare(context.Background(), createRequest{PathPrefix: "notes/doc.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/share/gitnote/" + url.PathEscape(created.Token)
+	from := "&from=" + url.QueryEscape("notes/doc.md")
+	for path, body := range map[string]string{
+		"notes/my image.png":         "a",
+		"notes/100% plan.png":        "b",
+		"notes/100% done.png":        "c",
+		"notes/double%20encoded.png": "d",
+	} {
+		// The frontend encodes each path exactly once (encodeURIComponent).
+		rec := performShareRequest(router, http.MethodGet, base+"/raw?path="+url.QueryEscape(path)+from)
+		if rec.Code != http.StatusOK || rec.Body.String() != body {
+			t.Fatalf("%s status = %d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+	assertShareNotFound(t, performShareRequest(router, http.MethodGet, base+"/raw?path="+url.QueryEscape("notes/double encoded.png")+from))
+}
+
+func FuzzStripNonRenderedMarkdown(f *testing.F) {
+	for _, seed := range []string{
+		"", "```", "- ```\n  x", "-    ", "1. > ```\n", "> > ~~~\n> x", "`", "<!--", "\t\t- \t```", "*\n- - -\n    x",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, markdown string) {
+		stripped := stripNonRenderedMarkdown(markdown)
+		if strings.Count(stripped, "\n") != strings.Count(strings.ReplaceAll(strings.ReplaceAll(markdown, "\r\n", "\n"), "\r", "\n"), "\n") {
+			t.Fatalf("line count changed for %q", markdown)
+		}
+		_ = markdownDependencyPaths("notes/doc.md", []byte(markdown))
+	})
+}
