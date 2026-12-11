@@ -787,6 +787,69 @@ func TestAllocationDetailEditsUpdateSummary(t *testing.T) {
 	}
 }
 
+func TestDeleteAllocationRefusesWhenTransactionsReferenceIt(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{
+		Month: "2026-05",
+		IncomeItems: []MonthPreviewIncomeItemRequest{{
+			Name: "Salary", AmountCents: 500000, AppliesToMonth: "2026-05",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Work", BudgetedCents: 50000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	food, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Food", BudgetedCents: 30000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Empty", BudgetedCents: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 5000, Date: "2026-05-10"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SplitTransaction(ctx, parent.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AllocationID: work.ID, AmountCents: 2000},
+		{AllocationID: food.ID, AmountCents: 3000},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	before := mustSummary(t, repo, ctx, "2026-05")
+
+	for _, allocation := range []Allocation{work, food} {
+		err := repo.DeleteAllocation(ctx, allocation.ID)
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("delete %s allocation err = %v, want ErrConflict", allocation.Name, err)
+		}
+	}
+	assertCount(t, repo, "wallet_transactions", "parent_transaction_id", parent.ID, 2)
+	after := mustSummary(t, repo, ctx, "2026-05")
+	if after.WalletBalanceCents != before.WalletBalanceCents || after.VarianceCents != 0 || after.SpendingTotalCents != 5000 {
+		t.Fatalf("summary changed by refused delete: before=%#v after=%#v", before, after)
+	}
+
+	if err := repo.DeleteAllocation(ctx, empty.ID); err != nil {
+		t.Fatalf("delete empty allocation: %v", err)
+	}
+	if err := repo.DeleteTransaction(ctx, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteAllocation(ctx, food.ID); err != nil {
+		t.Fatalf("delete food allocation after removing transactions: %v", err)
+	}
+	if summary := mustSummary(t, repo, ctx, "2026-05"); summary.VarianceCents != 0 || summary.WalletBalanceCents != 500000 {
+		t.Fatalf("summary after cleanup = %#v", summary)
+	}
+}
+
 func TestWriteErrorMapsStatusCodes(t *testing.T) {
 	repo, cleanup := newTestRepository(t)
 	defer cleanup()

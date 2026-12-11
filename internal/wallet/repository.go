@@ -523,7 +523,26 @@ func (r *Repository) DeleteAllocation(ctx context.Context, id string) error {
 	if err := r.ensureMonthOpen(ctx, allocation.MonthID); err != nil {
 		return err
 	}
-	return deleteByID(ctx, r.db, "wallet_allocations", id)
+	// wallet_transactions.allocation_id cascades on delete, which would drop
+	// ledger rows (including split children whose parent lives elsewhere)
+	// without reversing wallet_balance_cents. Refuse instead.
+	return r.db.Tx(ctx, func(tx *sql.Tx) error {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM wallet_transactions WHERE allocation_id = ?`, id).Scan(&count); err != nil {
+			return fmt.Errorf("check wallet allocation transactions: %w", err)
+		}
+		if count > 0 {
+			return conflictError("allocation has transactions; move or delete them first")
+		}
+		result, err := tx.ExecContext(ctx, `DELETE FROM wallet_allocations WHERE id = ?`, id)
+		if err != nil {
+			return fmt.Errorf("delete wallet_allocations: %w", err)
+		}
+		if ok, err := shared.QuerySingleResult(result); err == nil && !ok {
+			return shared.ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (r *Repository) CreateTransaction(ctx context.Context, monthKey string, req CreateTransactionRequest) (Transaction, error) {
