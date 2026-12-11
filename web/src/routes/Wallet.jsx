@@ -2396,8 +2396,15 @@ export default function WalletRoute() {
   const mobileTransactionAmountInputRef = useRef(null)
   const sheetTransactionAmountInputRef = useRef(null)
   const previousIsSettingsRef = useRef(isSettings)
+  // Per-loader request counters: a response is applied only if no newer
+  // request was started meanwhile (e.g. the user switched month).
+  const loadSeqRef = useRef(0)
+  const reviewSeqRef = useRef(0)
+  const allocationDetailSeqRef = useRef(0)
+  const reportsSeqRef = useRef(0)
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
     setError(null)
     try {
@@ -2410,6 +2417,7 @@ export default function WalletRoute() {
         api.get('/api/wallet/settings'),
         api.get('/api/wallet/months/book'),
       ])
+      if (seq !== loadSeqRef.current) return
       setMonths(monthList)
       setMonthBookRows(bookRows)
       setSummary(monthSummary)
@@ -2417,9 +2425,9 @@ export default function WalletRoute() {
       setBalanceInput(monthSummary ? moneyInputValue(monthSummary.wallet_balance_cents) : '')
       if (monthSummary) setMonthPreview(null)
     } catch (err) {
-      setError(err.message)
+      if (seq === loadSeqRef.current) setError(err.message)
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [isSettings, monthKey])
 
@@ -2780,6 +2788,7 @@ export default function WalletRoute() {
   }, [summary, isReview, activeAllocations])
 
   const loadReview = useCallback(async () => {
+    const seq = ++reviewSeqRef.current
     if (!isReview || !summary) return
     setError(null)
     try {
@@ -2789,13 +2798,14 @@ export default function WalletRoute() {
         rounded: String(reviewFilters.rounded),
       })
       const result = await api.get(`/api/wallet/months/${monthKey}/review?${params.toString()}`)
+      if (seq !== reviewSeqRef.current) return
       setReviewTransactions((result.transactions || []).map(transaction => ({
         ...transaction,
         amount_input: moneyInputValue(transaction.amount_cents),
         note_input: transaction.note || '',
       })))
     } catch (err) {
-      setError(err.message)
+      if (seq === reviewSeqRef.current) setError(err.message)
     }
   }, [isReview, monthKey, reviewFilters, summary])
 
@@ -2804,13 +2814,15 @@ export default function WalletRoute() {
   }, [loadReview])
 
   const loadAllocationDetail = useCallback(async () => {
+    const seq = ++allocationDetailSeqRef.current
     if (!isReview || !detailAllocationId) return
     setError(null)
     try {
       const detail = await api.get(`/api/wallet/allocations/${detailAllocationId}/detail`)
+      if (seq !== allocationDetailSeqRef.current) return
       setAllocationDetail(detail)
     } catch (err) {
-      setError(err.message)
+      if (seq === allocationDetailSeqRef.current) setError(err.message)
     }
   }, [detailAllocationId, isReview])
 
@@ -2839,6 +2851,7 @@ export default function WalletRoute() {
   }, [allocationDetail, summary])
 
   const loadReports = useCallback(async () => {
+    const seq = ++reportsSeqRef.current
     if (!isReports) return
     setError(null)
     try {
@@ -2851,12 +2864,13 @@ export default function WalletRoute() {
         api.get(`/api/wallet/reports/categories?${categoryParams.toString()}`).catch(err => err.status === 404 ? [] : Promise.reject(err)),
         api.get(`/api/wallet/reports/review?month=${monthKey}`).catch(err => err.status === 404 ? null : Promise.reject(err)),
       ])
+      if (seq !== reportsSeqRef.current) return
       setMonthlyReport(monthly)
       setAllocationReport(allocations)
       setCategoryReport(categories)
       setReviewReport(review)
     } catch (err) {
-      setError(err.message)
+      if (seq === reportsSeqRef.current) setError(err.message)
     }
   }, [isReports, monthKey, reportFrom, reportTo, reportAllocationFilter])
 
