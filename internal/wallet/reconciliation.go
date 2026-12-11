@@ -138,17 +138,24 @@ func ensureReconciliationAllocation(ctx context.Context, q shared.SQLer, monthID
 	return id, nil
 }
 
+// ensureReconciliationCategory returns the hidden system category used for
+// reconciliation transactions. It only ever uses a row carrying the
+// reconciliation system key (or the reserved system id); it never claims a
+// user-created category by name. When it has to create the category and the
+// name "Adjustment" is already taken by a user category, it falls back to a
+// non-conflicting name such as "Adjustment (system)".
 func ensureReconciliationCategory(ctx context.Context, q shared.SQLer, now string) (string, error) {
 	var id string
 	err := q.QueryRowContext(ctx, `SELECT id
 		FROM wallet_categories
-		WHERE id = ? OR system_key = ?
+		WHERE system_key = ? OR id = ?
 		ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
-		LIMIT 1`, ReconciliationCategoryID, ReconciliationCategorySystemKey, ReconciliationCategoryID).Scan(&id)
+		LIMIT 1`, ReconciliationCategorySystemKey, ReconciliationCategoryID, ReconciliationCategoryID).Scan(&id)
 	if err == nil {
+		// Keep the existing name: renaming could collide with a user category.
 		if _, err := q.ExecContext(ctx, `UPDATE wallet_categories
-			SET name = ?, system_key = ?, active = 1, sort_order = ?, updated_at = ?
-			WHERE id = ?`, ReconciliationCategoryName, ReconciliationCategorySystemKey, reconciliationAllocationSortOrder, now, id); err != nil {
+			SET system_key = ?, active = 1, sort_order = ?, updated_at = ?
+			WHERE id = ?`, ReconciliationCategorySystemKey, reconciliationAllocationSortOrder, now, id); err != nil {
 			return "", fmt.Errorf("update wallet reconciliation category: %w", err)
 		}
 		return id, nil
@@ -157,29 +164,34 @@ func ensureReconciliationCategory(ctx context.Context, q shared.SQLer, now strin
 		return "", fmt.Errorf("find wallet reconciliation category: %w", err)
 	}
 
-	err = q.QueryRowContext(ctx, `SELECT id
-		FROM wallet_categories
-		WHERE name = ?
-		LIMIT 1`, ReconciliationCategoryName).Scan(&id)
-	if err == nil {
-		if _, err := q.ExecContext(ctx, `UPDATE wallet_categories
-			SET system_key = ?, active = 1, sort_order = ?, updated_at = ?
-			WHERE id = ?`, ReconciliationCategorySystemKey, reconciliationAllocationSortOrder, now, id); err != nil {
-			return "", fmt.Errorf("claim wallet reconciliation category: %w", err)
-		}
-		return id, nil
+	name, err := availableReconciliationCategoryName(ctx, q)
+	if err != nil {
+		return "", err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("find wallet adjustment category by name: %w", err)
-	}
-
 	if _, err := q.ExecContext(ctx, `INSERT INTO wallet_categories
 		(id, name, system_key, active, sort_order, created_at, updated_at)
 		VALUES (?, ?, ?, 1, ?, ?, ?)`,
-		ReconciliationCategoryID, ReconciliationCategoryName, ReconciliationCategorySystemKey, reconciliationAllocationSortOrder, now, now); err != nil {
+		ReconciliationCategoryID, name, ReconciliationCategorySystemKey, reconciliationAllocationSortOrder, now, now); err != nil {
 		return "", fmt.Errorf("create wallet reconciliation category: %w", err)
 	}
 	return ReconciliationCategoryID, nil
+}
+
+func availableReconciliationCategoryName(ctx context.Context, q shared.SQLer) (string, error) {
+	candidates := []string{ReconciliationCategoryName, ReconciliationCategoryName + " (system)"}
+	for i := 2; i <= 20; i++ {
+		candidates = append(candidates, fmt.Sprintf("%s (system %d)", ReconciliationCategoryName, i))
+	}
+	for _, name := range candidates {
+		var count int
+		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM wallet_categories WHERE name = ?`, name).Scan(&count); err != nil {
+			return "", fmt.Errorf("check wallet category name: %w", err)
+		}
+		if count == 0 {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("no free name for wallet reconciliation category")
 }
 
 func insertReconciliationTransaction(ctx context.Context, q shared.SQLer, transaction Transaction) error {

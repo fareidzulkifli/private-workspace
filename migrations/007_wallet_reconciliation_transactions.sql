@@ -50,17 +50,25 @@ CREATE INDEX idx_wallet_transactions_allocation_id ON wallet_transactions(alloca
 CREATE INDEX idx_wallet_transactions_category_id ON wallet_transactions(category_id);
 CREATE INDEX idx_wallet_transactions_review ON wallet_transactions(month_id, category_id, rounded);
 
+-- Create the hidden reconciliation category unless one already carries the
+-- system key. Never claim a user-created category named 'Adjustment': if that
+-- name is taken, use a non-conflicting name instead.
 INSERT OR IGNORE INTO wallet_categories
   (id, name, system_key, active, sort_order, created_at, updated_at)
-VALUES
-  ('wallet-category-reconciliation-adjustment', 'Adjustment', 'reconciliation_adjustment', 1, 1000000, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+SELECT
+  'wallet-category-reconciliation-adjustment',
+  CASE
+    WHEN EXISTS (SELECT 1 FROM wallet_categories WHERE name = 'Adjustment') THEN 'Adjustment (system)'
+    ELSE 'Adjustment'
+  END,
+  'reconciliation_adjustment', 1, 1000000, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z'
+WHERE NOT EXISTS (SELECT 1 FROM wallet_categories WHERE system_key = 'reconciliation_adjustment');
 
 UPDATE wallet_categories
-SET system_key = 'reconciliation_adjustment',
-    active = 1,
+SET active = 1,
     sort_order = 1000000,
     updated_at = '1970-01-01T00:00:00Z'
-WHERE name = 'Adjustment';
+WHERE system_key = 'reconciliation_adjustment';
 
 DROP TABLE wallet_transactions_backup;
 DROP TABLE wallet_transaction_splits_backup;

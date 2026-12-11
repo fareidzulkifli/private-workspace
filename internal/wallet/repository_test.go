@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1147,6 +1148,117 @@ func TestPatchRejectsNullForNonNullableFields(t *testing.T) {
 	template, err := repo.UpdateIncomeTemplate(ctx, salary.ID, nullPatch("default_day"))
 	if err != nil || template.DefaultDay != nil {
 		t.Fatalf("null default_day = %#v, %v", template, err)
+	}
+}
+
+func TestReconciliationCategoryNeverClaimsUserAdjustmentCategory(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Simulate a database without the system category where the user owns a
+	// category called "Adjustment".
+	if _, err := repo.db.ExecContext(ctx, `DELETE FROM wallet_categories WHERE system_key = ?`, ReconciliationCategorySystemKey); err != nil {
+		t.Fatal(err)
+	}
+	userCategory, err := repo.CreateCategory(ctx, CreateCategoryRequest{Name: ReconciliationCategoryName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := repo.CreateBalanceUpdate(ctx, "2026-05", CreateBalanceUpdateRequest{NewBalanceCents: 100500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Transaction == nil || result.Transaction.CategoryID == userCategory.ID || result.Transaction.CategoryName != "Adjustment (system)" {
+		t.Fatalf("reconciliation transaction = %#v", result.Transaction)
+	}
+	stillUser, err := repo.GetCategory(ctx, userCategory.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillUser.SystemKey != nil || stillUser.Name != ReconciliationCategoryName {
+		t.Fatalf("user category was claimed: %#v", stillUser)
+	}
+	if _, err := repo.UpdateCategory(ctx, userCategory.ID, rawPatch(map[string]any{"sort_order": 5})); err != nil {
+		t.Fatalf("user Adjustment category should stay editable: %v", err)
+	}
+	// A second reconciliation reuses the system category.
+	again, err := repo.CreateBalanceUpdate(ctx, "2026-05", CreateBalanceUpdateRequest{NewBalanceCents: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Transaction == nil || again.Transaction.CategoryID != result.Transaction.CategoryID {
+		t.Fatalf("second reconciliation transaction = %#v", again.Transaction)
+	}
+}
+
+func TestMigration007KeepsUserAdjustmentCategory(t *testing.T) {
+	ctx := context.Background()
+	migrationsDir := t.TempDir()
+	files, err := filepath.Glob(filepath.Join("..", "..", "migrations", "*.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var migration007 string
+	for _, file := range files {
+		if strings.HasPrefix(filepath.Base(file), "007_") {
+			migration007 = file
+			continue
+		}
+		if filepath.Base(file) > "007" {
+			continue
+		}
+		copyFile(t, file, filepath.Join(migrationsDir, filepath.Base(file)))
+	}
+	if migration007 == "" {
+		t.Fatal("migration 007 not found")
+	}
+	dbPath := filepath.Join(t.TempDir(), "wallet.db")
+	open := func() *db.DB {
+		database, err := db.Open(ctx, db.Config{Path: dbPath, MigrationsDir: migrationsDir, AppEnv: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return database
+	}
+	database := open()
+	if _, err := database.ExecContext(ctx, `INSERT INTO wallet_categories (id, name, active, sort_order, created_at, updated_at)
+		VALUES ('user-adjustment', 'Adjustment', 1, 7, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	_ = database.Close()
+
+	copyFile(t, migration007, filepath.Join(migrationsDir, filepath.Base(migration007)))
+	database = open()
+	defer database.Close()
+	var userKey sql.NullString
+	var userSort int
+	if err := database.QueryRowContext(ctx, `SELECT system_key, sort_order FROM wallet_categories WHERE id = 'user-adjustment'`).Scan(&userKey, &userSort); err != nil {
+		t.Fatal(err)
+	}
+	if userKey.Valid || userSort != 7 {
+		t.Fatalf("user Adjustment category modified by migration: key=%v sort=%d", userKey, userSort)
+	}
+	var systemID, systemName string
+	if err := database.QueryRowContext(ctx, `SELECT id, name FROM wallet_categories WHERE system_key = ?`, ReconciliationCategorySystemKey).Scan(&systemID, &systemName); err != nil {
+		t.Fatal(err)
+	}
+	if systemID != ReconciliationCategoryID || systemName != "Adjustment (system)" {
+		t.Fatalf("system category = %s %q", systemID, systemName)
+	}
+}
+
+func copyFile(t *testing.T, from string, to string) {
+	t.Helper()
+	data, err := os.ReadFile(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(to, data, 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
