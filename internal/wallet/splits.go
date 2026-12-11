@@ -139,12 +139,18 @@ func (r *Repository) sanitizeSplitInput(ctx context.Context, parent Transaction,
 	if input.AmountCents <= 0 {
 		return Transaction{}, validationError("split amount must be greater than zero")
 	}
+	monthKey, err := r.monthKeyByID(ctx, parent.MonthID)
+	if err != nil {
+		return Transaction{}, err
+	}
 	date := strings.TrimSpace(input.Date)
 	if date == "" {
 		date = parent.Date
+		if !strings.HasPrefix(date, monthKey+"-") {
+			date = defaultDateForMonth(monthKey)
+		}
 	}
-	var err error
-	date, err = validateDate(date, "date")
+	date, err = validateDateInMonth(date, monthKey, "date")
 	if err != nil {
 		return Transaction{}, err
 	}

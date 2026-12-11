@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"private-workspace/internal/db"
 )
@@ -1018,6 +1019,73 @@ func TestSplitParentAmountCannotBeEdited(t *testing.T) {
 	after := mustSummary(t, repo, ctx, "2026-05")
 	if after.WalletBalanceCents != before.WalletBalanceCents || after.SpendingTotalCents != 5000 || after.VarianceCents != 0 {
 		t.Fatalf("summary changed: before=%#v after=%#v", before, after)
+	}
+}
+
+func TestTransactionDatesMustFallInsideTheirMonth(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Work", BudgetedCents: 50000})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 100, Date: "2026-06-01"}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("create with out-of-month date err = %v, want validation error", err)
+	}
+	defaulted, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := defaultDateForMonth("2026-05"); defaulted.Date != want || !strings.HasPrefix(defaulted.Date, "2026-05-") {
+		t.Fatalf("defaulted date = %q, want %q", defaulted.Date, want)
+	}
+	if _, err := repo.UpdateTransaction(ctx, defaulted.ID, rawPatch(map[string]any{"date": "2026-04-30"})); !errors.Is(err, ErrValidation) {
+		t.Fatalf("update with out-of-month date err = %v, want validation error", err)
+	}
+	if updated, err := repo.UpdateTransaction(ctx, defaulted.ID, rawPatch(map[string]any{"date": "2026-05-20"})); err != nil || updated.Date != "2026-05-20" {
+		t.Fatalf("update with in-month date = %#v, %v", updated, err)
+	}
+	if _, err := repo.SplitTransaction(ctx, defaulted.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AmountCents: 400, Date: "2026-05-21"},
+		{AmountCents: 600, Date: "2026-07-01"},
+	}}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("split with out-of-month date err = %v, want validation error", err)
+	}
+	split, err := repo.SplitTransaction(ctx, defaulted.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AmountCents: 400, Date: "2026-05-21"},
+		{AmountCents: 600},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if split.Children[0].Date != "2026-05-20" && split.Children[1].Date != "2026-05-20" {
+		t.Fatalf("split child without date should inherit parent date: %#v", split.Children)
+	}
+
+	// Today's month defaults to today's local date.
+	today := time.Now()
+	currentKey := today.Format("2006-01")
+	if currentKey != "2026-05" {
+		if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: currentKey}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current, err := repo.CreateAllocation(ctx, currentKey, CreateAllocationRequest{Name: "Now", BudgetedCents: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transaction, err := repo.CreateTransaction(ctx, currentKey, CreateTransactionRequest{AllocationID: current.ID, AmountCents: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transaction.Date != today.Format("2006-01-02") {
+		t.Fatalf("current month default date = %q, want today %q", transaction.Date, today.Format("2006-01-02"))
 	}
 }
 

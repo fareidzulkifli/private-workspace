@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"private-workspace/internal/db"
 	"private-workspace/internal/shared"
@@ -577,9 +576,9 @@ func (r *Repository) CreateTransaction(ctx context.Context, monthKey string, req
 	}
 	date := strings.TrimSpace(req.Date)
 	if date == "" {
-		date = time.Now().Format("2006-01-02")
+		date = defaultDateForMonth(month.Month)
 	}
-	date, err = validateDate(date, "date")
+	date, err = validateDateInMonth(date, month.Month, "date")
 	if err != nil {
 		return Transaction{}, err
 	}
@@ -663,7 +662,11 @@ func (r *Repository) UpdateTransaction(ctx context.Context, id string, patch map
 		if err != nil {
 			return Transaction{}, err
 		}
-		current.Date, err = validateDate(current.Date, "date")
+		monthKey, err := r.monthKeyByID(ctx, current.MonthID)
+		if err != nil {
+			return Transaction{}, err
+		}
+		current.Date, err = validateDateInMonth(current.Date, monthKey, "date")
 		if err != nil {
 			return Transaction{}, err
 		}
@@ -828,6 +831,17 @@ func (r *Repository) ensureAllocationTemplateExists(ctx context.Context, templat
 		return validationError("allocation template does not exist")
 	}
 	return nil
+}
+
+func (r *Repository) monthKeyByID(ctx context.Context, monthID string) (string, error) {
+	var monthKey string
+	if err := r.db.QueryRowContext(ctx, `SELECT month FROM wallet_months WHERE id = ?`, monthID).Scan(&monthKey); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", shared.ErrNotFound
+		}
+		return "", fmt.Errorf("get wallet month key: %w", err)
+	}
+	return monthKey, nil
 }
 
 func (r *Repository) ensureMonthOpen(ctx context.Context, monthID string) error {

@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
-	"time"
 
 	"private-workspace/internal/shared"
 )
@@ -94,7 +92,7 @@ func createReconciliationTransaction(ctx context.Context, q shared.SQLer, month 
 		MonthID:        month.ID,
 		AllocationID:   allocationID,
 		CategoryID:     categoryID,
-		Date:           reconciliationTransactionDate(month.Month),
+		Date:           defaultDateForMonth(month.Month),
 		AmountCents:    amount,
 		Note:           reconciliationTransactionNote(note),
 		Rounded:        false,
@@ -203,14 +201,6 @@ func reconciliationTransactionNote(note *string) *string {
 	}
 	value := "Reconcile balance"
 	return &value
-}
-
-func reconciliationTransactionDate(monthKey string) string {
-	today := time.Now().Format("2006-01-02")
-	if strings.HasPrefix(today, monthKey+"-") {
-		return today
-	}
-	return monthKey + "-01"
 }
 
 func (r *Repository) ListBalanceUpdates(ctx context.Context, monthKey string, limit int) ([]BalanceUpdate, error) {

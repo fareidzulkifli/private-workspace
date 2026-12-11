@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"private-workspace/internal/shared"
 )
@@ -47,6 +48,30 @@ func validateDate(value string, field string) (string, error) {
 		return "", validationErrorf("%s must use YYYY-MM-DD", field)
 	}
 	return value, nil
+}
+
+// validateDateInMonth validates a YYYY-MM-DD date and requires it to fall
+// inside the wallet month monthKey (YYYY-MM).
+func validateDateInMonth(value string, monthKey string, field string) (string, error) {
+	date, err := validateDate(value, field)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(date, monthKey+"-") {
+		return "", validationErrorf("%s must be within %s", field, monthKey)
+	}
+	return date, nil
+}
+
+// defaultDateForMonth is the date used when a ledger row omits one: today
+// (process local time) when today falls inside monthKey, otherwise the first
+// day of that month.
+func defaultDateForMonth(monthKey string) string {
+	today := time.Now().Format("2006-01-02")
+	if strings.HasPrefix(today, monthKey+"-") {
+		return today
+	}
+	return monthKey + "-01"
 }
 
 func normalizeAllocationType(value string) string {
