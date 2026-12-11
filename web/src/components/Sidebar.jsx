@@ -21,6 +21,10 @@ import {
   Wallet
 } from 'lucide-react'
 
+function isPublicPath(pathname) {
+  return pathname === '/login' || pathname.startsWith('/share')
+}
+
 export default function Sidebar() {
   const [navData, setNavData] = useState([])
   const [loading, setLoading] = useState(true)
@@ -31,7 +35,10 @@ export default function Sidebar() {
   const { pathname } = useLocation()
   const currentOrgSlug = params?.slug
 
+  const isPublicRoute = isPublicPath(pathname)
+
   const fetchNav = async () => {
+    if (isPublicPath(window.location.pathname)) return
     try {
       const res = await fetch('/api/nav')
       const data = await res.json()
@@ -72,18 +79,16 @@ export default function Sidebar() {
   }, [pathname, currentOrgSlug])
 
   useEffect(() => {
-    if (pathname === '/login' || pathname.startsWith('/share')) return
+    // /login and /share/* are anonymous; /api/nav would 401 there.
+    if (isPublicRoute) return
     fetchNav()
-  }, [])
-
-  useEffect(() => {
     window.addEventListener('taskUpdated', fetchNav)
     const interval = setInterval(fetchNav, 60000)
     return () => {
       window.removeEventListener('taskUpdated', fetchNav)
       clearInterval(interval)
     }
-  }, [])
+  }, [isPublicRoute])
 
   const handleCreateOrg = async () => {
     const name = prompt('Organization Name:')
@@ -106,7 +111,7 @@ export default function Sidebar() {
     }
   }
 
-  if (pathname === '/login' || pathname.startsWith('/share')) return null
+  if (isPublicRoute) return null
 
   return (
     <>

@@ -84,12 +84,10 @@ export default function Board({ orgId }) {
   const [newProjectName, setNewProjectName] = useState('')
 
   const handleTaskPatch = (taskId, updates) => {
-    let shouldDispatch = false
-    setTasks(prev => {
-      const current = prev.find(t => t.id === taskId)
-      shouldDispatch = current != null && 'status' in updates && updates.status !== current.status
-      return prev.map(t => t.id === taskId ? { ...t, ...updates } : t)
-    })
+    // Decide from the rendered tasks: the setTasks updater may run later.
+    const current = tasks.find(t => t.id === taskId)
+    const shouldDispatch = current != null && 'status' in updates && updates.status !== current.status
+    setTasks(prev => prev.map(t => t.id === taskId ? { ...t, ...updates } : t))
     if (shouldDispatch) {
       window.dispatchEvent(new Event('taskUpdated'))
     }

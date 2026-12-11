@@ -125,7 +125,9 @@ function rewriteMediaSrcs(html, filePath, rawBase) {
     const src = element.getAttribute(attr)
     if (!isLocalMediaRef(src)) return
 
-    const resolved = resolvePath(dir, stripURLSuffix(src))
+    // src is URL-ish (e.g. `my%20image.png`): decode it once to a raw repo
+    // path, then encode once for the query string.
+    const resolved = resolvePath(dir, decodePathSegment(stripURLSuffix(src)))
     element.setAttribute(attr, `${rawBase}?path=${encodeURIComponent(resolved)}&from=${encodeURIComponent(filePath)}`)
   }
 
@@ -152,7 +154,7 @@ function Breadcrumb({ path }) {
         <span key={i} className="gn-breadcrumb-item">
           {i > 0 && <ChevronRight size={11} className="gn-breadcrumb-sep" />}
           <span className={i === parts.length - 1 ? 'gn-breadcrumb-current' : 'gn-breadcrumb-seg'}>
-            {decodeURIComponent(part)}
+            {part}
           </span>
         </span>
       ))}
@@ -233,7 +235,7 @@ export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pathPrefix: filePath,
-          title: decodePathSegment(filename),
+          title: filename,
         }),
       })
       const data = await res.json()
@@ -267,8 +269,8 @@ export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisi
   const rawUrl   = filePath ? `${rawBase}?path=${encodeURIComponent(filePath)}` : null
   const downloadUrl = filePath && downloadBase ? `${downloadBase}?path=${encodeURIComponent(filePath)}` : rawUrl
   const downloadFilename = downloadBase && ext === 'md'
-    ? decodeURIComponent(filename).replace(/\.[^.]*$/, '') + '.zip'
-    : decodeURIComponent(filename)
+    ? filename.replace(/\.[^.]*$/, '') + '.zip'
+    : filename
 
   useEffect(() => {
     if (content === null || ext !== 'md') {
@@ -362,20 +364,34 @@ export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisi
     setError(null)
     setActiveSheet(0)
 
+    // Ignore results from a previous file once the selection has changed.
+    let cancelled = false
+    const controller = new AbortController()
+    const cleanup = () => {
+      cancelled = true
+      controller.abort()
+    }
+
     if (isText) {
-      fetch(rawUrl)
+      fetch(rawUrl, { signal: controller.signal })
         .then(r => {
           if (!r.ok) throw new Error(`Failed to load file (${r.status})`)
           return r.text()
         })
-        .then(text => setContent(text))
-        .catch(err => setError(err.message))
-        .finally(() => setLoading(false))
-      return
+        .then(text => {
+          if (!cancelled) setContent(text)
+        })
+        .catch(err => {
+          if (!cancelled) setError(err.message)
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false)
+        })
+      return cleanup
     }
 
     if (isDocx || isExcel) {
-      fetch(rawUrl)
+      fetch(rawUrl, { signal: controller.signal })
         .then(r => {
           if (!r.ok) throw new Error(`Failed to load file (${r.status})`)
           return r.arrayBuffer()
@@ -384,7 +400,7 @@ export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisi
           if (isDocx) {
             const mammoth = await loadMammoth()
             const result = await mammoth.convertToHtml({ arrayBuffer: buffer })
-            setRendered({ type: 'docx', html: sanitizeGeneratedPreviewHtml(result.value) })
+            if (!cancelled) setRendered({ type: 'docx', html: sanitizeGeneratedPreviewHtml(result.value) })
           } else {
             const mod = await import('xlsx')
             const XLSX = mod.default || mod
@@ -393,12 +409,16 @@ export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisi
               name,
               html: sanitizeGeneratedPreviewHtml(XLSX.utils.sheet_to_html(wb.Sheets[name])),
             }))
-            setRendered({ type: 'excel', sheets })
+            if (!cancelled) setRendered({ type: 'excel', sheets })
           }
         })
-        .catch(err => setError(err.message))
-        .finally(() => setLoading(false))
-      return
+        .catch(err => {
+          if (!cancelled) setError(err.message)
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false)
+        })
+      return cleanup
     }
 
     // Unknown binary — nothing to render

@@ -97,10 +97,10 @@ function TreeNode({ name, node, depth, selectedPath, onSelect, defaultOpen }) {
         className={`gitnote-tree-item ${isSelected ? 'selected' : ''}`}
         style={{ paddingLeft: `${14 + depth * 14}px` }}
         onClick={() => onSelect(node.__path)}
-        title={decodeURIComponent(name)}
+        title={name}
       >
         {getFileIcon(name)}
-        <span className="gitnote-tree-label">{decodeURIComponent(name)}</span>
+        <span className="gitnote-tree-label">{name}</span>
       </div>
     )
   }
@@ -116,7 +116,7 @@ function TreeNode({ name, node, depth, selectedPath, onSelect, defaultOpen }) {
           ? <FolderOpen size={13} className="gn-icon-folder" />
           : <Folder size={13} className="gn-icon-folder" />
         }
-        <span className="gitnote-tree-label">{decodeURIComponent(name)}</span>
+        <span className="gitnote-tree-label">{name}</span>
       </div>
       {open && (
         <div>
@@ -205,9 +205,9 @@ export default function GitNoteExplorer({ selectedPath, onSelect, treeUrl = '/ap
             >
               <div style={{ marginTop: '2px' }}>{getFileIcon(name)}</div>
               <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', marginLeft: '6px' }}>
-                <span className="gitnote-tree-label" style={{ fontSize: '13px' }}>{decodeURIComponent(name)}</span>
+                <span className="gitnote-tree-label" style={{ fontSize: '13px' }}>{name}</span>
                 <span style={{ fontSize: '11px', color: 'var(--gn-text-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {decodeURIComponent(f.path)}
+                  {f.path}
                 </span>
               </div>
             </div>

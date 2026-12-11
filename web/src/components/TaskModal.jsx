@@ -148,7 +148,12 @@ export default function TaskModal({ task, onClose, onTaskUpdated, onTaskPatch, p
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filename: file.name, contentType: file.type })
       })
-      const { signedUrl, key } = await presignRes.json()
+      const presign = await presignRes.json().catch(() => ({}))
+      if (!presignRes.ok || presign.error) {
+        throw new Error(presign.error || presignRes.statusText || 'Failed to prepare upload')
+      }
+      const { signedUrl, key } = presign
+      if (!signedUrl || !key) throw new Error('Failed to prepare upload')
       const uploadRes = await fetch(signedUrl, {
         method: 'PUT',
         body: file,
@@ -162,7 +167,10 @@ export default function TaskModal({ task, onClose, onTaskUpdated, onTaskPatch, p
           filename: file.name, r2_key: key, mime_type: file.type, size_bytes: file.size
         })
       })
-      const newAttachment = await attachRes.json()
+      const newAttachment = await attachRes.json().catch(() => ({}))
+      if (!attachRes.ok || newAttachment.error) {
+        throw new Error(newAttachment.error || attachRes.statusText || 'Failed to save attachment')
+      }
       setAttachments([...attachments, newAttachment])
     } catch (err) {
       alert('Upload error: ' + err.message)

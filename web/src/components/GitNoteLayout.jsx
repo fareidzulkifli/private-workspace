@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react'
 import { LayoutDashboard, Menu, X, Sun, Moon } from 'lucide-react'
 import GitNoteExplorer from './GitNoteExplorer'
 import GitNoteViewer from './GitNoteViewer'
+import { decodePathSegments, encodePathSegments } from '../lib/gitnotePath'
 
 export default function GitNoteLayout({ initialPath }) {
   const [selectedPath, setSelectedPath] = useState(
@@ -33,8 +34,8 @@ export default function GitNoteLayout({ initialPath }) {
   // Handle browser back/forward
   useEffect(() => {
     const handlePop = () => {
-      const raw = window.location.pathname.replace(/^\/gitnote\/?/, '')
-      setSelectedPath(raw || null)
+      const segments = decodePathSegments(window.location.pathname.replace(/^\/gitnote\/?/, ''))
+      setSelectedPath(segments.length > 0 ? segments.join('/') : null)
     }
     window.addEventListener('popstate', handlePop)
     return () => window.removeEventListener('popstate', handlePop)
@@ -62,7 +63,7 @@ export default function GitNoteLayout({ initialPath }) {
 
   const handleSelect = (path) => {
     setSelectedPath(path)
-    window.history.pushState(null, '', '/gitnote/' + path)
+    window.history.pushState(null, '', '/gitnote/' + encodePathSegments(path))
     if (isMobile) setExplorerOpen(false)
   }
 

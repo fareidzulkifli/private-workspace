@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { LogIn } from 'lucide-react'
 import GitNoteViewer from './GitNoteViewer'
+import { decodePathSegments } from '../lib/gitnotePath'
 
 export default function ShareNoteLayout({ token, filePath }) {
   const [theme, setTheme] = useState('light')
@@ -33,9 +34,9 @@ export default function ShareNoteLayout({ token, filePath }) {
 
   useEffect(() => {
     const onPop = () => {
-      const prefix = `/share/${token}/`
-      setSelectedPath(window.location.pathname.startsWith(prefix)
-        ? decodeURIComponent(window.location.pathname.slice(prefix.length))
+      const segments = decodePathSegments(window.location.pathname)
+      setSelectedPath(segments[0] === 'share' && segments[1] === token && segments.length > 2
+        ? segments.slice(2).join('/')
         : null)
     }
     window.addEventListener('popstate', onPop)

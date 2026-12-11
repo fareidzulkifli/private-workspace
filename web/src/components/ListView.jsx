@@ -289,7 +289,11 @@ function ProjectGroup({ project, tasks, isExpanded, onToggleProject, onTaskClick
   const handleDeleteProject = async () => {
     if (!confirm('Are you sure you want to delete this project? All tasks will be deleted.')) return
     try {
-      await fetch(`/api/projects/${project.id}`, { method: 'DELETE' })
+      const res = await fetch(`/api/projects/${project.id}`, { method: 'DELETE' })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.error || res.statusText || 'Request failed')
+      }
       onProjectDeleted(project.id)
       window.dispatchEvent(new Event('taskUpdated'))
     } catch (err) {
@@ -831,20 +835,22 @@ function TaskRow({ task, onTaskClick, onTaskPatch, isExpanded, onToggleExpand, o
   const isHorizontalRef = useRef(false)
   const swipingRef = useRef(false)
 
-  const patchTask = async (updates) => {
+  const patchTask = async (updates, rollback) => {
     try {
       const res = await fetch(`/api/tasks/${task.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates),
       })
-      const serverTask = await res.json()
-      if (!serverTask.error) {
-        onTaskPatch(task.id, serverTask)
+      const serverTask = await res.json().catch(() => ({}))
+      if (!res.ok || serverTask.error) {
+        throw new Error(serverTask.error || res.statusText || 'Request failed')
       }
+      onTaskPatch(task.id, serverTask)
     } catch (err) {
       console.error('Failed to patch task:', err)
-      alert('Failed to update task')
+      onTaskPatch(task.id, rollback)
+      alert('Failed to update task: ' + err.message)
     }
   }
 
@@ -852,14 +858,14 @@ function TaskRow({ task, onTaskClick, onTaskPatch, isExpanded, onToggleExpand, o
     e.stopPropagation()
     const newStatus = isDone ? 'In Progress' : 'Done'
     onTaskPatch(task.id, { status: newStatus })
-    patchTask({ status: newStatus })
+    patchTask({ status: newStatus }, { status: task.status })
   }
 
   const handleToggleFlag = (e, flag) => {
     e.stopPropagation()
     const newVal = !task[flag]
     onTaskPatch(task.id, { [flag]: newVal })
-    patchTask({ [flag]: newVal })
+    patchTask({ [flag]: newVal }, { [flag]: task[flag] })
   }
 
   const handleTouchStart = (e) => {
@@ -897,12 +903,16 @@ function TaskRow({ task, onTaskClick, onTaskPatch, isExpanded, onToggleExpand, o
   const handleDeleteTask = async () => {
     try {
       setDeleting(true)
-      await fetch(`/api/tasks/${task.id}`, { method: 'DELETE' })
+      const res = await fetch(`/api/tasks/${task.id}`, { method: 'DELETE' })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.error || res.statusText || 'Request failed')
+      }
       onTaskDeleted(task.id)
       setShowDeleteConfirm(false)
       window.dispatchEvent(new Event('taskUpdated'))
     } catch (err) {
-      alert('Failed to delete task')
+      alert('Failed to delete task: ' + err.message)
       setDeleting(false)
     }
   }
