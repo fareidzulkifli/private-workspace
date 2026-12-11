@@ -91,6 +91,39 @@ func TestLoadFromLookupRejectsInvalidTTL(t *testing.T) {
 	}
 }
 
+func TestLoadFromLookupTimezone(t *testing.T) {
+	base := map[string]string{
+		"SQLITE_PATH":         "./data/test.db",
+		"APP_SECRET":          "test-secret",
+		"ADMIN_EMAIL":         "admin@example.com",
+		"ADMIN_PASSWORD_HASH": "argon2id$hash",
+	}
+	cfg, err := LoadFromLookup(mapLookup(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AppTimezone != "Asia/Kuala_Lumpur" || cfg.Location == nil || cfg.Location.String() != "Asia/Kuala_Lumpur" {
+		t.Fatalf("default timezone = %q / %v", cfg.AppTimezone, cfg.Location)
+	}
+	if _, offset := time.Date(2026, 1, 1, 0, 0, 0, 0, cfg.Location).Zone(); offset != 8*3600 {
+		t.Fatalf("Asia/Kuala_Lumpur offset = %d", offset)
+	}
+
+	base["APP_TIMEZONE"] = "UTC"
+	cfg, err = LoadFromLookup(mapLookup(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Location.String() != "UTC" {
+		t.Fatalf("Location = %v", cfg.Location)
+	}
+
+	base["APP_TIMEZONE"] = "Mars/Olympus_Mons"
+	if _, err := LoadFromLookup(mapLookup(base)); err == nil || !strings.Contains(err.Error(), "APP_TIMEZONE") {
+		t.Fatalf("expected APP_TIMEZONE error, got %v", err)
+	}
+}
+
 func mapLookup(values map[string]string) lookupFunc {
 	return func(key string) (string, bool) {
 		value, ok := values[key]

@@ -8,7 +8,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // embed the IANA database so APP_TIMEZONE validates without system tzdata
 )
+
+// DefaultTimezone is the IANA zone used for calendar dates (dashboard "today",
+// month boundaries, default transaction dates) when APP_TIMEZONE is unset.
+const DefaultTimezone = "Asia/Kuala_Lumpur"
 
 const (
 	EnvDevelopment = "development"
@@ -39,6 +44,8 @@ type Config struct {
 	GitNoteRepo       string
 	GrokAPIKey        string
 	MalaysiaState     string
+	AppTimezone       string
+	Location          *time.Location
 }
 
 type lookupFunc func(string) (string, bool)
@@ -62,6 +69,7 @@ func LoadFromLookup(lookup lookupFunc) (Config, error) {
 		GitNoteOwner:  "fareidzulkifli",
 		GitNoteRepo:   "BA-notes",
 		MalaysiaState: "kuala-lumpur",
+		AppTimezone:   DefaultTimezone,
 	}
 
 	if value, ok := env(lookup, "APP_ENV"); ok {
@@ -192,6 +200,14 @@ func LoadFromLookup(lookup lookupFunc) (Config, error) {
 	}
 	if value, ok := env(lookup, "MALAYSIA_HOLIDAY_STATE"); ok {
 		cfg.MalaysiaState = value
+	}
+
+	if value, ok := env(lookup, "APP_TIMEZONE"); ok {
+		cfg.AppTimezone = value
+	}
+	cfg.Location, err = time.LoadLocation(cfg.AppTimezone)
+	if err != nil {
+		return Config{}, fmt.Errorf("APP_TIMEZONE must be a valid IANA time zone: %w", err)
 	}
 
 	return cfg, nil
