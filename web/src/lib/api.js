@@ -3,6 +3,26 @@ let session = { authenticated: false }
 
 const unsafeMethods = new Set(['POST', 'PATCH', 'PUT', 'DELETE'])
 
+function isPublicPath(pathname) {
+  return pathname === '/login' || pathname.startsWith('/login/') ||
+    pathname === '/share' || pathname.startsWith('/share/')
+}
+
+function handleUnauthorized() {
+  const wasAuthenticated = session.authenticated
+  csrfToken = null
+  session = { authenticated: false }
+  // Let Shell drop its authenticated state before we redirect, otherwise it
+  // bounces straight back from /login to /dashboard.
+  if (wasAuthenticated) {
+    window.dispatchEvent(new Event('authChanged'))
+  }
+  if (!isPublicPath(window.location.pathname)) {
+    window.history.replaceState(null, '', '/login')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+  }
+}
+
 async function request(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase()
   const headers = new Headers(options.headers || {})
@@ -28,9 +48,8 @@ async function request(path, options = {}) {
   const contentType = res.headers.get('Content-Type') || ''
   const data = contentType.includes('application/json') ? await res.json() : await res.text()
 
-  if (res.status === 401 && !window.location.pathname.startsWith('/login')) {
-    window.history.replaceState(null, '', '/login')
-    window.dispatchEvent(new PopStateEvent('popstate'))
+  if (res.status === 401) {
+    handleUnauthorized()
   }
 
   if (!res.ok) {
@@ -60,9 +79,8 @@ export async function apiFetch(input, init = {}) {
     headers,
     credentials: 'include',
   })
-  if (res.status === 401 && !window.location.pathname.startsWith('/login')) {
-    window.history.replaceState(null, '', '/login')
-    window.dispatchEvent(new PopStateEvent('popstate'))
+  if (res.status === 401) {
+    handleUnauthorized()
   }
   return res
 }
@@ -84,9 +102,8 @@ export function installAPIFetch() {
       headers,
       credentials: 'include',
     })
-    if (res.status === 401 && !window.location.pathname.startsWith('/login')) {
-      window.history.replaceState(null, '', '/login')
-      window.dispatchEvent(new PopStateEvent('popstate'))
+    if (res.status === 401) {
+      handleUnauthorized()
     }
     return res
   }
@@ -110,7 +127,14 @@ export async function login(email, password) {
 }
 
 export async function logout() {
-  const result = await request('/api/auth/logout', { method: 'POST' })
+  let result
+  try {
+    result = await request('/api/auth/logout', { method: 'POST' })
+  } catch (err) {
+    // A 401 means the session is already gone; anything else is a real failure.
+    if (err.status !== 401) throw err
+    result = { ok: true }
+  }
   csrfToken = null
   session = { authenticated: false }
   window.dispatchEvent(new Event('authChanged'))

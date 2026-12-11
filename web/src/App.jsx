@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom'
 import Sidebar from './components/Sidebar'
-import { refreshSession } from './lib/api'
+import { getSession, refreshSession } from './lib/api'
 
 const Login = lazy(() => import('./routes/Login'))
 const Dashboard = lazy(() => import('./routes/Dashboard'))
@@ -37,21 +37,32 @@ function Shell() {
 
   useEffect(() => {
     let mounted = true
-    const load = () => refreshSession()
-      .then(session => {
-        if (mounted) setAuthenticated(!!session.authenticated)
-      })
-      .catch(() => {
-        if (mounted) setAuthenticated(false)
-      })
-      .finally(() => {
-        if (mounted) setLoading(false)
-      })
+    let seq = 0
+    const load = () => {
+      const current = ++seq
+      return refreshSession()
+        .then(session => {
+          if (mounted && current === seq) setAuthenticated(!!session.authenticated)
+        })
+        .catch(() => {
+          if (mounted && current === seq) setAuthenticated(false)
+        })
+        .finally(() => {
+          if (mounted) setLoading(false)
+        })
+    }
+    // login/logout/401 update the local session synchronously before firing
+    // authChanged; mirror it immediately so a following navigate() doesn't
+    // bounce off the stale state while the server re-check is in flight.
+    const handleAuthChanged = () => {
+      setAuthenticated(!!getSession().authenticated)
+      load()
+    }
     load()
-    window.addEventListener('authChanged', load)
+    window.addEventListener('authChanged', handleAuthChanged)
     return () => {
       mounted = false
-      window.removeEventListener('authChanged', load)
+      window.removeEventListener('authChanged', handleAuthChanged)
     }
   }, [])
 
