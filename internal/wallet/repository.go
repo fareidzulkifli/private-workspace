@@ -619,17 +619,22 @@ func (r *Repository) UpdateTransaction(ctx context.Context, id string, patch map
 		return Transaction{}, err
 	}
 	previousAmount := current.AmountCents
-	balanceRelevant := (current.Kind == "spend" || current.Kind == "income") && current.ParentTransactionID == nil
-	if balanceRelevant {
-		hasChildren, err := r.transactionHasSplitChildren(ctx, current.ID)
+	hasChildren := false
+	if current.ParentTransactionID == nil {
+		hasChildren, err = r.transactionHasSplitChildren(ctx, current.ID)
 		if err != nil {
 			return Transaction{}, err
 		}
-		balanceRelevant = !hasChildren
 	}
-	if current.ParentTransactionID != nil {
-		if _, amountPatch := patch["amount_cents"]; amountPatch {
+	balanceRelevant := (current.Kind == "spend" || current.Kind == "income") && current.ParentTransactionID == nil && !hasChildren
+	if _, amountPatch := patch["amount_cents"]; amountPatch {
+		if current.ParentTransactionID != nil {
 			return Transaction{}, validationError("split detail amount cannot be edited")
+		}
+		if hasChildren {
+			// Split children must always sum to the parent amount, and the
+			// parent is hidden from totals, so its amount is frozen.
+			return Transaction{}, validationError("split transaction amount cannot be edited")
 		}
 	}
 	if raw, ok := patch["allocation_id"]; ok {

@@ -972,6 +972,46 @@ func TestBalanceUpdateClearsVarianceAndRecordsAppliedDifference(t *testing.T) {
 	assertBalanceUpdateClearsVariance(500000)
 }
 
+func TestSplitParentAmountCannotBeEdited(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Work", BudgetedCents: 50000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 5000, Date: "2026-05-10"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	split, err := repo.SplitTransaction(ctx, parent.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AmountCents: 2000},
+		{AmountCents: 3000},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := mustSummary(t, repo, ctx, "2026-05")
+
+	if _, err := repo.UpdateTransaction(ctx, parent.ID, rawPatch(map[string]any{"amount_cents": 9000})); !errors.Is(err, ErrValidation) {
+		t.Fatalf("split parent amount edit err = %v, want validation error", err)
+	}
+	if _, err := repo.UpdateTransaction(ctx, split.Children[0].ID, rawPatch(map[string]any{"amount_cents": 2500})); !errors.Is(err, ErrValidation) {
+		t.Fatalf("split child amount edit err = %v, want validation error", err)
+	}
+	if updated, err := repo.UpdateTransaction(ctx, parent.ID, rawPatch(map[string]any{"note": "still editable"})); err != nil || updated.AmountCents != 5000 {
+		t.Fatalf("split parent note edit = %#v, %v", updated, err)
+	}
+	after := mustSummary(t, repo, ctx, "2026-05")
+	if after.WalletBalanceCents != before.WalletBalanceCents || after.SpendingTotalCents != 5000 || after.VarianceCents != 0 {
+		t.Fatalf("summary changed: before=%#v after=%#v", before, after)
+	}
+}
+
 func TestWriteErrorMapsStatusCodes(t *testing.T) {
 	repo, cleanup := newTestRepository(t)
 	defer cleanup()
