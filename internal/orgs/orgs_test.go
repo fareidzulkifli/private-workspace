@@ -1,10 +1,13 @@
 package orgs
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"testing"
 
@@ -74,5 +77,92 @@ func TestDeleteOrgDeletesAttachmentObjects(t *testing.T) {
 	}
 	if remaining != 1 {
 		t.Fatalf("remaining attachment rows = %d, want 1", remaining)
+	}
+}
+
+func createOrg(t *testing.T, router http.Handler, name string) Organization {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"name": name})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/orgs", bytes.NewReader(body)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create %q status=%d body=%s", name, rec.Code, rec.Body.String())
+	}
+	var org Organization
+	if err := json.Unmarshal(rec.Body.Bytes(), &org); err != nil {
+		t.Fatal(err)
+	}
+	return org
+}
+
+func TestCreateOrgSlugFallbackAndUniqueness(t *testing.T) {
+	database := openTestDB(t)
+	router := chi.NewRouter()
+	NewHandler(database, nil).RegisterRoutes(router)
+
+	fallbackRE := regexp.MustCompile(`^org-[a-z0-9]{8}$`)
+	first := createOrg(t, router, "日本")
+	second := createOrg(t, router, "!!!")
+	if !fallbackRE.MatchString(first.Slug) || !fallbackRE.MatchString(second.Slug) {
+		t.Fatalf("fallback slugs = %q, %q", first.Slug, second.Slug)
+	}
+	if first.Slug == second.Slug {
+		t.Fatalf("fallback slugs collide: %q", first.Slug)
+	}
+
+	a := createOrg(t, router, "Acme")
+	b := createOrg(t, router, "acme!")
+	c := createOrg(t, router, "ACME")
+	if a.Slug != "acme" || b.Slug != "acme-2" || c.Slug != "acme-3" {
+		t.Fatalf("slugs = %q, %q, %q", a.Slug, b.Slug, c.Slug)
+	}
+
+	// Each slug resolves to its own organization.
+	for _, org := range []Organization{first, second, a, b, c} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/orgs/by-slug/"+org.Slug, nil))
+		var got Organization
+		_ = json.Unmarshal(rec.Body.Bytes(), &got)
+		if rec.Code != http.StatusOK || got.ID != org.ID {
+			t.Fatalf("by-slug %q status=%d got=%+v", org.Slug, rec.Code, got)
+		}
+	}
+}
+
+func TestRenameOrgSlugFallbackAndUniqueness(t *testing.T) {
+	database := openTestDB(t)
+	repo := NewRepository(database)
+	ctx := context.Background()
+	acme, err := repo.Create(ctx, "Acme", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := repo.Create(ctx, "Other", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rename := func(id, name string) Organization {
+		t.Helper()
+		raw, _ := json.Marshal(name)
+		org, err := repo.Update(ctx, id, map[string]json.RawMessage{"name": raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return org
+	}
+
+	if got := rename(other.ID, "Acme"); got.Slug != "acme-2" {
+		t.Fatalf("rename into existing slug = %q, want acme-2", got.Slug)
+	}
+	// Renaming to a name with the same slug keeps the organization's own slug.
+	if got := rename(acme.ID, "ACME"); got.Slug != "acme" {
+		t.Fatalf("rename keeping slug = %q, want acme", got.Slug)
+	}
+	if got := rename(acme.ID, "???"); !regexp.MustCompile(`^org-[a-z0-9]{8}$`).MatchString(got.Slug) {
+		t.Fatalf("rename fallback slug = %q", got.Slug)
+	}
+	if got := rename(acme.ID, "Renamed Co"); got.Slug != "renamed-co" {
+		t.Fatalf("rename slug = %q", got.Slug)
 	}
 }

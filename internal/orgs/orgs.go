@@ -87,14 +87,19 @@ func (r *Repository) Create(ctx context.Context, name string, orderIndex float64
 		return Organization{}, errors.New("Name is required")
 	}
 	now := shared.Now()
+	id := shared.NewID()
+	slug, err := r.uniqueSlug(ctx, slugOrFallback(name, id), id)
+	if err != nil {
+		return Organization{}, err
+	}
 	org := Organization{
-		ID:         shared.NewID(),
+		ID:         id,
 		Name:       name,
-		Slug:       ToSlug(name),
+		Slug:       slug,
 		OrderIndex: orderIndex,
 		CreatedAt:  now,
 	}
-	_, err := r.db.ExecContext(ctx, `INSERT INTO organizations (id, name, slug, order_index, created_at)
+	_, err = r.db.ExecContext(ctx, `INSERT INTO organizations (id, name, slug, order_index, created_at)
 		VALUES (?, ?, ?, ?, ?)`, org.ID, org.Name, org.Slug, org.OrderIndex, org.CreatedAt)
 	if err != nil {
 		if isUniqueConstraint(err) {
@@ -138,7 +143,10 @@ func (r *Repository) Update(ctx context.Context, id string, patch map[string]jso
 			return Organization{}, errors.New("Name is required")
 		}
 		current.Name = name
-		current.Slug = ToSlug(name)
+		current.Slug, err = r.uniqueSlug(ctx, slugOrFallback(name, current.ID), current.ID)
+		if err != nil {
+			return Organization{}, err
+		}
 	}
 	if raw, ok := patch["order_index"]; ok {
 		current.OrderIndex, err = shared.ParseOptionalFloat(raw)
@@ -375,6 +383,45 @@ func ToSlug(name string) string {
 	value = slugDashRE.ReplaceAllString(value, "-")
 	value = strings.Trim(value, "-")
 	return value
+}
+
+// slugOrFallback returns ToSlug(name), or "org-" plus a short suffix derived
+// from the organization id when the name has no ASCII letters or digits
+// (e.g. "日本" or "!!!"), which would otherwise give an empty, unreachable slug.
+func slugOrFallback(name string, id string) string {
+	if slug := ToSlug(name); slug != "" {
+		return slug
+	}
+	suffix := strings.ToLower(strings.ReplaceAll(id, "-", ""))
+	suffix = slugReplaceRE.ReplaceAllString(suffix, "")
+	if len(suffix) > 8 {
+		suffix = suffix[:8]
+	}
+	if suffix == "" {
+		suffix = strings.ReplaceAll(shared.NewID(), "-", "")[:8]
+	}
+	return "org-" + suffix
+}
+
+const maxSlugAttempts = 1000
+
+// uniqueSlug returns base, or base with "-2", "-3", ... appended, choosing the
+// first candidate not used by an organization other than excludeID.
+func (r *Repository) uniqueSlug(ctx context.Context, base string, excludeID string) (string, error) {
+	for i := 1; i <= maxSlugAttempts; i++ {
+		candidate := base
+		if i > 1 {
+			candidate = fmt.Sprintf("%s-%d", base, i)
+		}
+		var count int
+		if err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM organizations WHERE slug = ? AND id != ?", candidate, excludeID).Scan(&count); err != nil {
+			return "", fmt.Errorf("check organization slug: %w", err)
+		}
+		if count == 0 {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("organization slug already exists")
 }
 
 func scanOrganization(scanner interface {
