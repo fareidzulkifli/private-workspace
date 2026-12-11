@@ -116,7 +116,13 @@ func (s *Service) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	email := normalizeEmail(req.Email)
+	if len(email) > security.MaxEmailLength {
+		httputil.WriteError(w, http.StatusBadRequest, "Invalid input")
+		return
+	}
 	ip := httputil.ClientIP(r)
+	// Allow reserves the attempt before the slow password check, so concurrent
+	// guesses are counted immediately. Only a successful login clears it.
 	if !s.limiter.Allow(ip, email) {
 		httputil.WriteError(w, http.StatusTooManyRequests, "Too many login attempts. Try again later.")
 		return
@@ -124,11 +130,14 @@ func (s *Service) Login(w http.ResponseWriter, r *http.Request) {
 
 	user, ok, err := s.store.VerifyAdminPassword(r.Context(), email, req.Password)
 	if errors.Is(err, ErrNotFound) || (err == nil && !ok) {
-		s.limiter.RecordFailure(ip, email)
 		if s.logger != nil {
 			s.logger.Printf("login failed request_id=%s email=%s ip=%s", httputil.RequestID(r), email, ip)
 		}
 		httputil.WriteError(w, http.StatusUnauthorized, "Invalid email or password")
+		return
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		httputil.WriteError(w, http.StatusServiceUnavailable, "Login temporarily unavailable. Try again.")
 		return
 	}
 	if err != nil {
