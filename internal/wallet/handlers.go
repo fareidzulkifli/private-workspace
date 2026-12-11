@@ -1,8 +1,10 @@
 package wallet
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -97,7 +99,7 @@ func (h *Handler) CreateMonth(w http.ResponseWriter, r *http.Request) {
 	}
 	month, err := h.repo.CreateMonth(r.Context(), req)
 	if err != nil {
-		httputil.WriteError(w, http.StatusBadRequest, err.Error())
+		writeError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusCreated, month)
@@ -111,7 +113,7 @@ func (h *Handler) PreviewMonth(w http.ResponseWriter, r *http.Request) {
 	}
 	preview, err := h.repo.PreviewMonth(r.Context(), req)
 	if err != nil {
-		httputil.WriteError(w, http.StatusBadRequest, err.Error())
+		writeError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, preview)
@@ -545,10 +547,28 @@ func parsePositiveInt(value string, fallback int) int {
 	return parsed
 }
 
+// writeError maps repository errors to HTTP responses:
+// validation -> 400, not found -> 404, conflicts (closed month, duplicate
+// month, referenced rows, SQLite FOREIGN KEY/UNIQUE failures) -> 409, and any
+// other error -> 500 with a generic message (the real error is logged).
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, shared.ErrNotFound) {
+	switch {
+	case errors.Is(err, shared.ErrNotFound) || errors.Is(err, sql.ErrNoRows):
 		httputil.NotFound(w, r)
-		return
+	case errors.Is(err, ErrConflict):
+		httputil.WriteError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrValidation) || isJSONInputError(err):
+		httputil.WriteError(w, http.StatusBadRequest, err.Error())
+	case isForeignKeyConstraintError(err):
+		httputil.WriteError(w, http.StatusConflict, "This record is still in use by other wallet data")
+	case isUniqueConstraintError(err):
+		httputil.WriteError(w, http.StatusConflict, "A wallet record with the same value already exists")
+	default:
+		method, path := "", ""
+		if r != nil {
+			method, path = r.Method, r.URL.Path
+		}
+		log.Printf("wallet: %s %s: %v", method, path, err)
+		httputil.WriteError(w, http.StatusInternalServerError, "Internal error")
 	}
-	httputil.WriteError(w, http.StatusBadRequest, err.Error())
 }

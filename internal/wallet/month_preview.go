@@ -3,7 +3,6 @@ package wallet
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -112,7 +111,7 @@ func (r *Repository) ensureMonthDoesNotExist(ctx context.Context, monthKey strin
 		return fmt.Errorf("check wallet month: %w", err)
 	}
 	if count > 0 {
-		return errors.New("wallet month already exists")
+		return conflictError("wallet month already exists")
 	}
 	return nil
 }
@@ -201,7 +200,7 @@ func sanitizePreviewIncome(month Month, input MonthPreviewIncomeItemRequest) (In
 		return IncomeItem{}, err
 	}
 	if input.AmountCents < 0 {
-		return IncomeItem{}, errors.New("income amount must be zero or greater")
+		return IncomeItem{}, validationError("income amount must be zero or greater")
 	}
 	receivedDate := optionalStringPtr(input.ReceivedDate)
 	if receivedDate != nil {
@@ -238,7 +237,7 @@ func sanitizePreviewAllocation(ctx context.Context, q shared.SQLer, month Month,
 		return Allocation{}, err
 	}
 	if input.BudgetedCents < 0 {
-		return Allocation{}, errors.New("allocation budget must be zero or greater")
+		return Allocation{}, validationError("allocation budget must be zero or greater")
 	}
 	var templateID *string
 	if input.TemplateID != nil {
@@ -249,7 +248,7 @@ func sanitizePreviewAllocation(ctx context.Context, q shared.SQLer, month Month,
 				return Allocation{}, fmt.Errorf("check wallet allocation template: %w", err)
 			}
 			if count == 0 {
-				return Allocation{}, errors.New("allocation template does not exist")
+				return Allocation{}, validationError("allocation template does not exist")
 			}
 			templateID = &trimmed
 		}

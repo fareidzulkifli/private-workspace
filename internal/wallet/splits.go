@@ -3,7 +3,6 @@ package wallet
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -19,26 +18,26 @@ func (r *Repository) SplitTransaction(ctx context.Context, id string, req Create
 		return TransactionSplitResult{}, err
 	}
 	if parent.ParentTransactionID != nil {
-		return TransactionSplitResult{}, errors.New("split detail cannot be split again")
+		return TransactionSplitResult{}, validationError("split detail cannot be split again")
 	}
 	if parent.Kind != "spend" {
-		return TransactionSplitResult{}, errors.New("only spending transactions can be split")
+		return TransactionSplitResult{}, validationError("only spending transactions can be split")
 	}
 	if parent.Source == "reconciliation" {
-		return TransactionSplitResult{}, errors.New("reconciliation transactions cannot be split")
+		return TransactionSplitResult{}, validationError("reconciliation transactions cannot be split")
 	}
 	hasChildren, err := r.transactionHasSplitChildren(ctx, parent.ID)
 	if err != nil {
 		return TransactionSplitResult{}, err
 	}
 	if hasChildren {
-		return TransactionSplitResult{}, errors.New("transaction is already split")
+		return TransactionSplitResult{}, validationError("transaction is already split")
 	}
 	if len(req.Splits) < 2 {
-		return TransactionSplitResult{}, errors.New("at least two split rows are required")
+		return TransactionSplitResult{}, validationError("at least two split rows are required")
 	}
 	if len(req.Splits) > 20 {
-		return TransactionSplitResult{}, errors.New("split rows cannot exceed 20")
+		return TransactionSplitResult{}, validationError("split rows cannot exceed 20")
 	}
 
 	children := make([]Transaction, 0, len(req.Splits))
@@ -53,7 +52,7 @@ func (r *Repository) SplitTransaction(ctx context.Context, id string, req Create
 		children = append(children, child)
 	}
 	if total != parent.AmountCents {
-		return TransactionSplitResult{}, errors.New("split rows must sum to the original transaction amount")
+		return TransactionSplitResult{}, validationError("split rows must sum to the original transaction amount")
 	}
 
 	err = r.db.Tx(ctx, func(tx *sql.Tx) error {
@@ -117,7 +116,7 @@ func (r *Repository) SplitTransactionDetail(ctx context.Context, id string) (Tra
 		return TransactionSplitDetail{}, err
 	}
 	if len(children) == 0 {
-		return TransactionSplitDetail{}, errors.New("transaction is not split")
+		return TransactionSplitDetail{}, validationError("transaction is not split")
 	}
 	return TransactionSplitDetail{Parent: parent, Children: children}, nil
 }
@@ -138,7 +137,7 @@ func (r *Repository) sanitizeSplitInput(ctx context.Context, parent Transaction,
 		return Transaction{}, err
 	}
 	if input.AmountCents <= 0 {
-		return Transaction{}, errors.New("split amount must be greater than zero")
+		return Transaction{}, validationError("split amount must be greater than zero")
 	}
 	date := strings.TrimSpace(input.Date)
 	if date == "" {

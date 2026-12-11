@@ -3,8 +3,6 @@ package wallet
 import (
 	"database/sql"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"strings"
 
 	"private-workspace/internal/shared"
@@ -38,7 +36,7 @@ var validAdjustmentReasons = map[string]bool{
 func validateMonth(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if !shared.ValidateMonthKey(value) {
-		return "", errors.New("month must use YYYY-MM")
+		return "", validationError("month must use YYYY-MM")
 	}
 	return value, nil
 }
@@ -46,7 +44,7 @@ func validateMonth(value string) (string, error) {
 func validateDate(value string, field string) (string, error) {
 	value = strings.TrimSpace(value)
 	if !shared.ValidateDateKey(value) {
-		return "", fmt.Errorf("%s must use YYYY-MM-DD", field)
+		return "", validationErrorf("%s must use YYYY-MM-DD", field)
 	}
 	return value, nil
 }
@@ -69,7 +67,7 @@ func normalizeAdjustmentReason(value string) (string, error) {
 		value = "manual_correction"
 	}
 	if !validAdjustmentReasons[value] {
-		return "", errors.New("adjustment reason is invalid")
+		return "", validationError("adjustment reason is invalid")
 	}
 	return value, nil
 }
@@ -77,7 +75,7 @@ func normalizeAdjustmentReason(value string) (string, error) {
 func normalizeRequiredName(value string, label string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return "", fmt.Errorf("%s is required", label)
+		return "", validationErrorf("%s is required", label)
 	}
 	return value, nil
 }
@@ -107,7 +105,7 @@ func optionalStringPtr(value *string) *string {
 func parsePatchInt64(raw json.RawMessage, field string) (int64, error) {
 	var value int64
 	if err := json.Unmarshal(raw, &value); err != nil {
-		return 0, fmt.Errorf("%s must be an integer", field)
+		return 0, validationErrorf("%s must be an integer", field)
 	}
 	return value, nil
 }
@@ -134,7 +132,7 @@ func parsePatchOptionalInt(raw json.RawMessage, field string) (*int, error) {
 func parsePatchBool(raw json.RawMessage, field string) (bool, error) {
 	var value bool
 	if err := json.Unmarshal(raw, &value); err != nil {
-		return false, fmt.Errorf("%s must be a boolean", field)
+		return false, validationErrorf("%s must be a boolean", field)
 	}
 	return value, nil
 }
@@ -142,7 +140,7 @@ func parsePatchBool(raw json.RawMessage, field string) (bool, error) {
 func parsePatchOptionalString(raw json.RawMessage, field string) (*string, error) {
 	value, err := shared.ParseOptionalString(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%s must be a string", field)
+		return nil, validationErrorf("%s must be a string", field)
 	}
 	return optionalStringPtr(value), nil
 }

@@ -3,7 +3,15 @@ package wallet
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"private-workspace/internal/db"
@@ -776,6 +784,59 @@ func TestAllocationDetailEditsUpdateSummary(t *testing.T) {
 	}
 	if len(detail.Allocation.DefaultCategories) != 1 || detail.Allocation.DefaultCategories[0].ID != "wallet-category-office-supplies" {
 		t.Fatalf("allocation defaults = %#v", detail.Allocation.DefaultCategories)
+	}
+}
+
+func TestWriteErrorMapsStatusCodes(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05"}); err != nil {
+		t.Fatal(err)
+	}
+	_, duplicateMonthErr := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05"})
+	_, invalidMonthErr := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-13"})
+	_, missingMonthErr := repo.GetMonth(ctx, "2026-01")
+	_, invalidPatchErr := repo.UpdateMonth(ctx, "2026-05", map[string]json.RawMessage{"opening_balance_cents": json.RawMessage(`"abc"`)})
+	if _, err := repo.CreateCategory(ctx, CreateCategoryRequest{Name: "Snacks"}); err != nil {
+		t.Fatal(err)
+	}
+	_, duplicateCategoryErr := repo.CreateCategory(ctx, CreateCategoryRequest{Name: "Snacks"})
+	if _, err := repo.CloseMonth(ctx, "2026-05"); err != nil {
+		t.Fatal(err)
+	}
+	_, closedMonthErr := repo.CreateIncome(ctx, "2026-05", CreateIncomeRequest{Name: "Salary", AmountCents: 100})
+
+	cases := []struct {
+		name    string
+		err     error
+		status  int
+		message string
+	}{
+		{"validation", invalidMonthErr, http.StatusBadRequest, "month must use YYYY-MM"},
+		{"patch type", invalidPatchErr, http.StatusBadRequest, "opening_balance_cents must be an integer"},
+		{"not found", missingMonthErr, http.StatusNotFound, ""},
+		{"duplicate month", duplicateMonthErr, http.StatusConflict, "wallet month already exists"},
+		{"closed month", closedMonthErr, http.StatusConflict, "wallet month is closed"},
+		{"unique constraint", duplicateCategoryErr, http.StatusConflict, "A wallet record with the same value already exists"},
+		{"foreign key", fmt.Errorf("delete wallet_categories: %w", errors.New("FOREIGN KEY constraint failed (787)")), http.StatusConflict, "This record is still in use by other wallet data"},
+		{"internal", fmt.Errorf("list wallet months: %w", errors.New("disk I/O error")), http.StatusInternalServerError, "Internal error"},
+	}
+	for _, tc := range cases {
+		if tc.err == nil {
+			t.Fatalf("%s: expected an error", tc.name)
+		}
+		rec := httptest.NewRecorder()
+		writeError(rec, httptest.NewRequest(http.MethodGet, "/api/wallet/months", nil), tc.err)
+		if rec.Code != tc.status {
+			t.Fatalf("%s: status = %d, want %d (body=%s)", tc.name, rec.Code, tc.status, rec.Body.String())
+		}
+		if tc.message != "" && !strings.Contains(rec.Body.String(), tc.message) {
+			t.Fatalf("%s: body = %s, want message %q", tc.name, rec.Body.String(), tc.message)
+		}
 	}
 }
 

@@ -129,7 +129,7 @@ func (r *Repository) UpdateAllocationTemplate(ctx context.Context, id string, pa
 	if raw, ok := patch["name"]; ok {
 		current.Name, err = shared.ParseRequiredString(raw)
 		if err != nil || current.Name == "" {
-			return AllocationTemplate{}, errors.New("Allocation template name is required")
+			return AllocationTemplate{}, validationError("Allocation template name is required")
 		}
 	}
 	if raw, ok := patch["default_amount_cents"]; ok {
@@ -138,7 +138,7 @@ func (r *Repository) UpdateAllocationTemplate(ctx context.Context, id string, pa
 			return AllocationTemplate{}, err
 		}
 		if current.DefaultAmountCents < 0 {
-			return AllocationTemplate{}, errors.New("default amount must be zero or greater")
+			return AllocationTemplate{}, validationError("default amount must be zero or greater")
 		}
 	}
 	if raw, ok := patch["type"]; ok {
@@ -170,7 +170,7 @@ func (r *Repository) UpdateAllocationTemplate(ctx context.Context, id string, pa
 	updateCategories := false
 	if raw, ok := patch["default_category_ids"]; ok {
 		if err := json.Unmarshal(raw, &categoryIDs); err != nil {
-			return AllocationTemplate{}, errors.New("default_category_ids must be a list")
+			return AllocationTemplate{}, validationError("default_category_ids must be a list")
 		}
 		categoryIDs, err = r.sanitizeDefaultCategoryIDs(ctx, categoryIDs)
 		if err != nil {
@@ -270,7 +270,7 @@ func sanitizeDefaultCategoryIDs(ctx context.Context, q shared.SQLer, ids []strin
 			return nil, fmt.Errorf("check wallet default category: %w", err)
 		}
 		if count == 0 {
-			return nil, errors.New("default category does not exist")
+			return nil, validationError("default category does not exist")
 		}
 		seen[id] = true
 		out = append(out, id)
@@ -362,7 +362,7 @@ func (r *Repository) UpdateIncomeTemplate(ctx context.Context, id string, patch 
 	if raw, ok := patch["name"]; ok {
 		current.Name, err = shared.ParseRequiredString(raw)
 		if err != nil || current.Name == "" {
-			return IncomeTemplate{}, errors.New("Income template name is required")
+			return IncomeTemplate{}, validationError("Income template name is required")
 		}
 	}
 	if raw, ok := patch["default_amount_cents"]; ok {
@@ -371,7 +371,7 @@ func (r *Repository) UpdateIncomeTemplate(ctx context.Context, id string, patch 
 			return IncomeTemplate{}, err
 		}
 		if current.DefaultAmountCents < 0 {
-			return IncomeTemplate{}, errors.New("default amount must be zero or greater")
+			return IncomeTemplate{}, validationError("default amount must be zero or greater")
 		}
 	}
 	if raw, ok := patch["default_day"]; ok {
@@ -480,16 +480,16 @@ func (r *Repository) UpdateCategory(ctx context.Context, id string, patch map[st
 	}
 	if current.SystemKey != nil && *current.SystemKey == "unsorted" {
 		if _, ok := patch["active"]; ok {
-			return Category{}, errors.New("Unsorted category cannot be deactivated")
+			return Category{}, validationError("Unsorted category cannot be deactivated")
 		}
 	}
 	if current.SystemKey != nil && *current.SystemKey == ReconciliationCategorySystemKey {
-		return Category{}, errors.New("Adjustment category cannot be edited")
+		return Category{}, validationError("Adjustment category cannot be edited")
 	}
 	if raw, ok := patch["name"]; ok {
 		current.Name, err = shared.ParseRequiredString(raw)
 		if err != nil || current.Name == "" {
-			return Category{}, errors.New("Category name is required")
+			return Category{}, validationError("Category name is required")
 		}
 	}
 	if raw, ok := patch["active"]; ok {
@@ -524,10 +524,10 @@ func (r *Repository) DeleteCategory(ctx context.Context, id string) error {
 		return err
 	}
 	if category.SystemKey != nil && *category.SystemKey == "unsorted" {
-		return errors.New("Unsorted category cannot be deleted")
+		return validationError("Unsorted category cannot be deleted")
 	}
 	if category.SystemKey != nil && *category.SystemKey == ReconciliationCategorySystemKey {
-		return errors.New("Adjustment category cannot be deleted")
+		return validationError("Adjustment category cannot be deleted")
 	}
 	return deleteByID(ctx, r.db, "wallet_categories", id)
 }
@@ -645,7 +645,7 @@ func sanitizeAllocationTemplate(req CreateAllocationTemplateRequest) (Allocation
 		return AllocationTemplate{}, err
 	}
 	if req.DefaultAmountCents < 0 {
-		return AllocationTemplate{}, errors.New("default amount must be zero or greater")
+		return AllocationTemplate{}, validationError("default amount must be zero or greater")
 	}
 	active := true
 	if req.Active != nil {
@@ -667,7 +667,7 @@ func sanitizeIncomeTemplate(req CreateIncomeTemplateRequest) (IncomeTemplate, er
 		return IncomeTemplate{}, err
 	}
 	if req.DefaultAmountCents < 0 {
-		return IncomeTemplate{}, errors.New("default amount must be zero or greater")
+		return IncomeTemplate{}, validationError("default amount must be zero or greater")
 	}
 	if err := validateDefaultDay(req.DefaultDay); err != nil {
 		return IncomeTemplate{}, err
@@ -706,7 +706,7 @@ func validateDefaultDay(day *int) error {
 		return nil
 	}
 	if *day < 1 || *day > 31 {
-		return errors.New("default_day must be between 1 and 31")
+		return validationError("default_day must be between 1 and 31")
 	}
 	return nil
 }

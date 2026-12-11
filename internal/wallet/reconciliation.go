@@ -17,7 +17,7 @@ func (r *Repository) CreateBalanceUpdate(ctx context.Context, monthKey string, r
 		return BalanceUpdateResult{}, err
 	}
 	if month.Status == "closed" {
-		return BalanceUpdateResult{}, errors.New("wallet month is closed")
+		return BalanceUpdateResult{}, errMonthClosed()
 	}
 	expectedBalance, err := r.expectedBalance(ctx, month.ID)
 	if err != nil {
@@ -249,10 +249,10 @@ func (r *Repository) CreateReconciliationAdjustment(ctx context.Context, monthKe
 		return ReconciliationAdjustment{}, err
 	}
 	if month.Status == "closed" {
-		return ReconciliationAdjustment{}, errors.New("wallet month is closed")
+		return ReconciliationAdjustment{}, errMonthClosed()
 	}
 	if req.AmountCents == 0 {
-		return ReconciliationAdjustment{}, errors.New("adjustment amount cannot be zero")
+		return ReconciliationAdjustment{}, validationError("adjustment amount cannot be zero")
 	}
 	reason, err := normalizeAdjustmentReason(req.Reason)
 	if err != nil {
@@ -343,7 +343,7 @@ func (r *Repository) ensureBalanceUpdateBelongsToMonth(ctx context.Context, bala
 		return fmt.Errorf("check wallet balance update: %w", err)
 	}
 	if count == 0 {
-		return errors.New("balance update does not belong to this wallet month")
+		return validationError("balance update does not belong to this wallet month")
 	}
 	return nil
 }
