@@ -850,6 +850,66 @@ func TestDeleteAllocationRefusesWhenTransactionsReferenceIt(t *testing.T) {
 	}
 }
 
+func TestCarryForwardIgnoresSplitParentOnceSplit(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	settings, err := repo.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emergency := allocationTemplateByName(t, settings.AllocationTemplates, "Emergency Fund")
+	if _, err := repo.UpdateAllocationTemplate(ctx, emergency.ID, rawPatch(map[string]any{
+		"default_amount_cents": 10000,
+		"carry_forward":        true,
+		"active":               true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", UseTemplates: true, CarryForward: true}); err != nil {
+		t.Fatal(err)
+	}
+	may := mustSummary(t, repo, ctx, "2026-05")
+	emergencyAllocation := allocationByName(t, may.Allocations, "Emergency Fund")
+
+	juneRequest := CreateMonthRequest{Month: "2026-06", UseTemplates: true, CarryForward: true}
+	preview, err := repo.PreviewMonth(ctx, juneRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := allocationByNameRaw(t, preview.Allocations, "Emergency Fund").BudgetedCents; got != 20000 {
+		t.Fatalf("june emergency preview without transactions = %d, want 20000", got)
+	}
+
+	misc, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Misc", BudgetedCents: 5000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{
+		AllocationID: emergencyAllocation.ID,
+		Date:         "2026-05-15",
+		AmountCents:  2500,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SplitTransaction(ctx, parent.ID, CreateTransactionSplitRequest{Splits: []TransactionSplitInput{
+		{AllocationID: emergencyAllocation.ID, AmountCents: 1000},
+		{AllocationID: misc.ID, AmountCents: 1500},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	preview, err = repo.PreviewMonth(ctx, juneRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := allocationByNameRaw(t, preview.Allocations, "Emergency Fund").BudgetedCents; got != 19000 {
+		t.Fatalf("june emergency preview after split = %d, want 19000 (10000 default + 9000 remaining)", got)
+	}
+}
+
 func TestWriteErrorMapsStatusCodes(t *testing.T) {
 	repo, cleanup := newTestRepository(t)
 	defer cleanup()

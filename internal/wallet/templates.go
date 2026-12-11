@@ -605,7 +605,7 @@ func previousAllocationRemaining(ctx context.Context, q shared.SQLer, monthID st
 	err := q.QueryRowContext(ctx, `SELECT
 			a.budgeted_cents - COALESCE(SUM(CASE WHEN t.kind = 'spend' THEN t.amount_cents ELSE 0 END), 0) AS remaining_cents
 		FROM wallet_allocations a
-		LEFT JOIN wallet_transactions t ON t.allocation_id = a.id
+		LEFT JOIN wallet_transactions t ON t.allocation_id = a.id AND `+visibleTransactionCondition("t")+`
 		WHERE a.month_id = ? AND (a.template_id = ? OR (a.template_id IS NULL AND lower(a.name) = lower(?)))
 		GROUP BY a.id
 		ORDER BY CASE WHEN a.template_id = ? THEN 0 ELSE 1 END
