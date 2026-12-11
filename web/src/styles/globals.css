@@ -772,6 +772,12 @@ input::placeholder, textarea::placeholder { color: var(--text-disabled); }
     var(--background);
 }
 
+/* The list is a flex column; without this, project sections (overflow: hidden)
+   shrink to fit the view and clip their tasks instead of letting the list scroll. */
+.list-view > * {
+  flex-shrink: 0;
+}
+
 .task-list-header {
   border-bottom: 1px solid var(--border) !important;
   color: var(--text-disabled);
@@ -7442,4 +7448,47 @@ body:has(.gitnote-page) {
 [data-theme='light'] .task-project-header .mobile-add-btn {
   background: rgba(255, 255, 255, 0.10) !important;
   border-color: rgba(255, 255, 255, 0.34) !important;
+}
+
+/* ── Org task board: keep the header pinned on mobile ──
+   The page used 100vh and an absolutely positioned header. On mobile browsers
+   100vh is taller than the visible screen, so the whole page scrolled and took
+   the header with it. Size the board to the visible viewport, keep the header
+   in normal flow, and scroll only the task list. */
+@media (max-width: 768px) {
+  html:has(.task-workspace),
+  body:has(.task-workspace) {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  .app-container:has(.task-workspace) {
+    height: 100vh;
+    height: 100dvh;
+  }
+  .app-container:has(.task-workspace) .main-content {
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .org-page:has(.task-workspace) {
+    height: 100%;
+  }
+  .board-view.task-workspace {
+    height: 100%;
+    min-height: 0;
+  }
+  .task-workspace > .board-header {
+    position: relative;
+    flex-shrink: 0;
+  }
+  .task-workspace > .list-view {
+    flex: 1;
+    min-height: 0;
+    height: auto !important;
+    padding-top: 0 !important;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
 }
