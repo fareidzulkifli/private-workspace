@@ -3408,9 +3408,9 @@ export default function WalletRoute() {
       .map(id => byId.get(id))
       .filter(Boolean)
       .map((item, index) => ({
+        // Keep _wallet_original so unsaved edits stay drafts across the reorder.
         ...item,
         sort_order: (index + 1) * 10,
-        _wallet_original: null,
       }))
     if (reordered.length !== items.length) return
 
