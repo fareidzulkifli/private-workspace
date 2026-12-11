@@ -165,10 +165,16 @@ func (r *Repository) UpdateMonth(ctx context.Context, monthKey string, patch map
 		return Month{}, errMonthClosed()
 	}
 	if raw, ok := patch["opening_balance_cents"]; ok {
+		previousOpening := current.OpeningBalanceCents
 		current.OpeningBalanceCents, err = parsePatchInt64(raw, "opening_balance_cents")
 		if err != nil {
 			return Month{}, err
 		}
+		// wallet_balance_cents is derived from the opening balance plus every
+		// ledger write (see CreateMonth), so an opening correction moves the
+		// wallet balance by the same delta and leaves variance unchanged. An
+		// explicit wallet_balance_cents in the same patch overrides this.
+		current.WalletBalanceCents += current.OpeningBalanceCents - previousOpening
 	}
 	if raw, ok := patch["wallet_balance_cents"]; ok {
 		current.WalletBalanceCents, err = parsePatchInt64(raw, "wallet_balance_cents")

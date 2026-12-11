@@ -35,15 +35,18 @@ func (r *Repository) CreateBalanceUpdate(ctx context.Context, monthKey string, r
 		Note:                 optionalStringPtr(req.Note),
 		CreatedAt:            now,
 	}
-	balanceDelta := req.NewBalanceCents - month.WalletBalanceCents
+	// The ledger adjustment must equal the recorded difference (new balance
+	// minus expected balance) so that, once the wallet balance is set to the
+	// counted value, expected == wallet and the variance is cleared.
+	ledgerAdjustment := update.DifferenceCents
 	var transactionID string
 
 	err = r.db.Tx(ctx, func(tx *sql.Tx) error {
 		if err := insertBalanceUpdate(ctx, tx, update); err != nil {
 			return err
 		}
-		if balanceDelta != 0 {
-			transaction, err := createReconciliationTransaction(ctx, tx, month, balanceDelta, req.Note, now)
+		if ledgerAdjustment != 0 {
+			transaction, err := createReconciliationTransaction(ctx, tx, month, ledgerAdjustment, req.Note, now)
 			if err != nil {
 				return err
 			}

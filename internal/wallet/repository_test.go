@@ -910,6 +910,68 @@ func TestCarryForwardIgnoresSplitParentOnceSplit(t *testing.T) {
 	}
 }
 
+func TestBalanceUpdateClearsVarianceAndRecordsAppliedDifference(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateIncome(ctx, "2026-05", CreateIncomeRequest{Name: "Salary", AmountCents: 500000, AppliesToMonth: "2026-05"}); err != nil {
+		t.Fatal(err)
+	}
+	month, err := repo.UpdateMonth(ctx, "2026-05", rawPatch(map[string]any{"opening_balance_cents": 10000}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Opening is part of the derived wallet balance, so editing it shifts the
+	// wallet by the same delta and keeps variance unchanged.
+	if month.OpeningBalanceCents != 10000 || month.WalletBalanceCents != 510000 {
+		t.Fatalf("month after opening edit = %#v", month)
+	}
+	if summary := mustSummary(t, repo, ctx, "2026-05"); summary.ExpectedBalanceCents != 510000 || summary.VarianceCents != 0 {
+		t.Fatalf("summary after opening edit = %#v", summary)
+	}
+
+	assertBalanceUpdateClearsVariance := func(newBalance int64) {
+		t.Helper()
+		result, err := repo.CreateBalanceUpdate(ctx, "2026-05", CreateBalanceUpdateRequest{NewBalanceCents: newBalance})
+		if err != nil {
+			t.Fatal(err)
+		}
+		update := result.BalanceUpdate
+		if update.DifferenceCents != newBalance-update.ExpectedBalanceCents {
+			t.Fatalf("balance update difference = %#v", update)
+		}
+		var applied int64
+		if result.Transaction != nil {
+			applied = result.Transaction.AmountCents
+			if result.Transaction.Kind == "spend" {
+				applied = -applied
+			}
+		}
+		if applied != update.DifferenceCents {
+			t.Fatalf("ledger adjustment %d != recorded difference %d (transaction=%#v)", applied, update.DifferenceCents, result.Transaction)
+		}
+		summary := mustSummary(t, repo, ctx, "2026-05")
+		if summary.WalletBalanceCents != newBalance || summary.ExpectedBalanceCents != newBalance || summary.VarianceCents != 0 {
+			t.Fatalf("summary after balance update to %d = %#v", newBalance, summary)
+		}
+	}
+	assertBalanceUpdateClearsVariance(505000)
+
+	// A manual wallet override leaves variance; the next balance update must
+	// clear it rather than carry it forward.
+	if _, err := repo.UpdateMonth(ctx, "2026-05", rawPatch(map[string]any{"wallet_balance_cents": 495000})); err != nil {
+		t.Fatal(err)
+	}
+	if summary := mustSummary(t, repo, ctx, "2026-05"); summary.VarianceCents != -10000 {
+		t.Fatalf("variance after manual override = %#v", summary)
+	}
+	assertBalanceUpdateClearsVariance(500000)
+}
+
 func TestWriteErrorMapsStatusCodes(t *testing.T) {
 	repo, cleanup := newTestRepository(t)
 	defer cleanup()
