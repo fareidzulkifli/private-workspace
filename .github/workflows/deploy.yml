@@ -8,7 +8,9 @@ on:
 
 concurrency:
   group: production-private-workspace
-  cancel-in-progress: true
+  # Queue new deploys instead of cancelling one mid-way (e.g. between the
+  # symlink switch and the health check / rollback).
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -149,25 +151,51 @@ jobs:
           find "$RELEASE_DIR/web/dist" -type f -exec chmod 640 {} +
           chmod 750 "$RELEASE_DIR/$APP_BINARY" "$RELEASE_DIR/$BACKUP_BINARY"
 
+          # Remember the release that is live now so a failed health check can
+          # roll back to it. Empty on the very first deploy.
+          PREVIOUS_RELEASE=""
+          if [ -L "$APP_ROOT/current" ]; then
+            PREVIOUS_RELEASE="$(readlink -f "$APP_ROOT/current" || true)"
+          fi
+          echo "Previous release: ${PREVIOUS_RELEASE:-<none>}"
+
           ln -sfn "$RELEASE_DIR" "$APP_ROOT/current.new"
           mv -Tf "$APP_ROOT/current.new" "$APP_ROOT/current"
 
           sudo systemctl restart "$SERVICE"
 
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if curl -fsS "http://127.0.0.1:4000/api/healthz" >/dev/null; then
-              echo "Health check passed"
-              break
-            fi
+          wait_healthy() {
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              if curl -fsS "http://127.0.0.1:4000/api/healthz" >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
 
-            if [ "$i" = "10" ]; then
-              echo "Health check failed"
-              sudo systemctl status "$SERVICE" --no-pager --full
-              exit 1
-            fi
+          if wait_healthy; then
+            echo "Health check passed"
+          else
+            echo "Health check failed for release $GITHUB_SHA"
+            sudo systemctl status "$SERVICE" --no-pager --full || true
 
-            sleep 1
-          done
+            if [ -n "$PREVIOUS_RELEASE" ] && [ -d "$PREVIOUS_RELEASE" ] && [ "$PREVIOUS_RELEASE" != "$(readlink -f "$RELEASE_DIR")" ]; then
+              echo "Rolling back to $PREVIOUS_RELEASE"
+              ln -sfn "$PREVIOUS_RELEASE" "$APP_ROOT/current.new"
+              mv -Tf "$APP_ROOT/current.new" "$APP_ROOT/current"
+              sudo systemctl restart "$SERVICE" || true
+              if wait_healthy; then
+                echo "Rollback health check passed"
+              else
+                echo "Rollback health check failed"
+              fi
+              sudo systemctl status "$SERVICE" --no-pager --full || true
+            else
+              echo "No previous release to roll back to"
+            fi
+            exit 1
+          fi
 
           rm -f "$ARCHIVE"
 

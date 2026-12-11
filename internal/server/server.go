@@ -69,8 +69,10 @@ func NewRouter(cfg Config) http.Handler {
 		r.Get("/api/auth/session", cfg.Auth.Session)
 	}
 	if cfg.DB != nil {
-		orgs.NewHandler(cfg.DB).RegisterRoutes(r)
-		projects.NewHandler(cfg.DB).RegisterRoutes(r)
+		// A nil cfg.R2 converts to a nil ObjectDeleter, which the handlers treat
+		// as "object storage not configured".
+		orgs.NewHandler(cfg.DB, cfg.R2).RegisterRoutes(r)
+		projects.NewHandler(cfg.DB, cfg.R2).RegisterRoutes(r)
 		tasks.NewHandler(cfg.DB, cfg.R2).RegisterRoutes(r)
 		uploads.NewHandler(cfg.R2).RegisterRoutes(r)
 		prompts.NewHandler(cfg.DB).RegisterRoutes(r)

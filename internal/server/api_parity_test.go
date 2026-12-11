@@ -94,10 +94,11 @@ func TestOrgProjectTaskNavArchiveAndDashboard(t *testing.T) {
 	if org["slug"] != "product-ops" {
 		t.Fatalf("slug = %v", org["slug"])
 	}
-	rec := perform(router, http.MethodPost, "/api/orgs", jsonBody(map[string]any{"name": "Product Ops"}), cookie, csrf)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("duplicate org status = %d body=%s", rec.Code, rec.Body.String())
+	duplicate := apiJSON[map[string]any](t, router, http.MethodPost, "/api/orgs", jsonBody(map[string]any{"name": "Product Ops"}), cookie, csrf, http.StatusCreated)
+	if duplicate["slug"] != "product-ops-2" {
+		t.Fatalf("duplicate org slug = %v", duplicate["slug"])
 	}
+	_ = apiJSON[map[string]any](t, router, http.MethodDelete, "/api/orgs/"+duplicate["id"].(string), nil, cookie, csrf, http.StatusOK)
 	bySlug := apiJSON[map[string]any](t, router, http.MethodGet, "/api/orgs/by-slug/product-ops", nil, cookie, "", http.StatusOK)
 	if bySlug["id"] != org["id"] {
 		t.Fatalf("by-slug id = %v want %v", bySlug["id"], org["id"])

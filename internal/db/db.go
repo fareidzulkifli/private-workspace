@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,7 +45,7 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 		}
 	}
 
-	sqlDB, err := sql.Open(sqliteDriver, cfg.Path)
+	sqlDB, err := sql.Open(sqliteDriver, DSN(cfg.Path))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -142,21 +143,76 @@ func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sq
 	return d.sql.QueryRowContext(ctx, query, args...)
 }
 
+// connPragmas are applied by the modernc.org/sqlite driver to every new
+// connection it opens (see DSN). They must live in the DSN rather than be run
+// once on the pool: the driver discards a connection after an interrupted
+// (context-cancelled) statement and database/sql then opens a fresh one, which
+// would otherwise come up with SQLite defaults (foreign_keys=0,
+// busy_timeout=0, synchronous=FULL).
+var connPragmas = []string{
+	"busy_timeout(5000)",
+	"foreign_keys(1)",
+	"journal_mode(WAL)",
+	"synchronous(NORMAL)",
+	"wal_autocheckpoint(1000)",
+}
+
+// DSN builds a modernc.org/sqlite data source name for path that applies
+// connPragmas on every connection.
+//
+// The driver splits the DSN at the first '?'. For DSNs that start with
+// "file:" it hands the whole string to sqlite3_open_v2 with SQLITE_OPEN_URI,
+// so SQLite percent-decodes the path and ignores the unknown "_pragma"
+// parameters, while the driver itself parses the query with url.ParseQuery.
+// Escaping the path therefore keeps characters such as '?', '#', '%' or
+// spaces from being misread as URI syntax.
+func DSN(path string) string {
+	q := url.Values{"_pragma": connPragmas}
+	if path == ":memory:" {
+		return "file::memory:?" + q.Encode()
+	}
+	return "file:" + escapeURIPath(path) + "?" + q.Encode()
+}
+
+func escapeURIPath(path string) string {
+	var b strings.Builder
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '-', c == '.', c == '_', c == '~', c == '/':
+			b.WriteByte(c)
+		default:
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	escaped := b.String()
+	// "file://" introduces an authority in SQLite URIs; collapse leading
+	// slashes so an absolute path like "//srv/x.db" is not read as one.
+	if strings.HasPrefix(escaped, "//") {
+		escaped = "/" + strings.TrimLeft(escaped, "/")
+	}
+	return escaped
+}
+
+// configure verifies that the per-connection pragmas from the DSN are active.
 func (d *DB) configure(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	pragmas := []string{
-		"PRAGMA journal_mode = WAL",
-		"PRAGMA synchronous = NORMAL",
-		"PRAGMA foreign_keys = ON",
-		"PRAGMA busy_timeout = 5000",
-		"PRAGMA wal_autocheckpoint = 1000",
+	var foreignKeys int
+	if err := d.sql.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		return fmt.Errorf("read foreign_keys pragma: %w", err)
 	}
-	for _, stmt := range pragmas {
-		if _, err := d.sql.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("set %s: %w", stmt, err)
-		}
+	if foreignKeys != 1 {
+		return fmt.Errorf("sqlite foreign_keys pragma is %d, want 1", foreignKeys)
+	}
+	var busyTimeout int
+	if err := d.sql.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		return fmt.Errorf("read busy_timeout pragma: %w", err)
+	}
+	if busyTimeout != 5000 {
+		return fmt.Errorf("sqlite busy_timeout pragma is %d, want 5000", busyTimeout)
 	}
 	return nil
 }

@@ -17,6 +17,7 @@ import (
 	"private-workspace/internal/db"
 	"private-workspace/internal/httputil"
 	"private-workspace/internal/shared"
+	"private-workspace/internal/tasks"
 )
 
 type Organization struct {
@@ -86,14 +87,19 @@ func (r *Repository) Create(ctx context.Context, name string, orderIndex float64
 		return Organization{}, errors.New("Name is required")
 	}
 	now := shared.Now()
+	id := shared.NewID()
+	slug, err := r.uniqueSlug(ctx, slugOrFallback(name, id), id)
+	if err != nil {
+		return Organization{}, err
+	}
 	org := Organization{
-		ID:         shared.NewID(),
+		ID:         id,
 		Name:       name,
-		Slug:       ToSlug(name),
+		Slug:       slug,
 		OrderIndex: orderIndex,
 		CreatedAt:  now,
 	}
-	_, err := r.db.ExecContext(ctx, `INSERT INTO organizations (id, name, slug, order_index, created_at)
+	_, err = r.db.ExecContext(ctx, `INSERT INTO organizations (id, name, slug, order_index, created_at)
 		VALUES (?, ?, ?, ?, ?)`, org.ID, org.Name, org.Slug, org.OrderIndex, org.CreatedAt)
 	if err != nil {
 		if isUniqueConstraint(err) {
@@ -137,7 +143,10 @@ func (r *Repository) Update(ctx context.Context, id string, patch map[string]jso
 			return Organization{}, errors.New("Name is required")
 		}
 		current.Name = name
-		current.Slug = ToSlug(name)
+		current.Slug, err = r.uniqueSlug(ctx, slugOrFallback(name, current.ID), current.ID)
+		if err != nil {
+			return Organization{}, err
+		}
 	}
 	if raw, ok := patch["order_index"]; ok {
 		current.OrderIndex, err = shared.ParseOptionalFloat(raw)
@@ -160,15 +169,30 @@ func (r *Repository) Update(ctx context.Context, id string, patch map[string]jso
 	return r.Get(ctx, id)
 }
 
-func (r *Repository) Delete(ctx context.Context, id string) error {
-	result, err := r.db.ExecContext(ctx, "DELETE FROM organizations WHERE id = ?", id)
+// Delete removes the organization (cascading to its tasks and their attachment
+// rows) and returns the R2 object keys that are no longer referenced, for the
+// caller to delete from object storage once the transaction has committed.
+func (r *Repository) Delete(ctx context.Context, id string) ([]string, error) {
+	var orphaned []string
+	err := r.db.Tx(ctx, func(tx *sql.Tx) error {
+		keys, err := tasks.CollectAttachmentKeys(ctx, tx, `SELECT a.r2_key FROM task_attachments a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id WHERE p.org_id = ?`, id)
+		if err != nil {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, "DELETE FROM organizations WHERE id = ?", id)
+		if err != nil {
+			return fmt.Errorf("delete organization: %w", err)
+		}
+		if ok, err := shared.QuerySingleResult(result); err == nil && !ok {
+			return shared.ErrNotFound
+		}
+		orphaned, err = tasks.UnreferencedKeys(ctx, tx, keys)
+		return err
+	})
 	if err != nil {
-		return fmt.Errorf("delete organization: %w", err)
+		return nil, err
 	}
-	if ok, err := shared.QuerySingleResult(result); err == nil && !ok {
-		return shared.ErrNotFound
-	}
-	return nil
+	return orphaned, nil
 }
 
 func (r *Repository) Nav(ctx context.Context) ([]NavOrganization, error) {
@@ -241,11 +265,14 @@ func (r *Repository) Nav(ctx context.Context) ([]NavOrganization, error) {
 }
 
 type Handler struct {
-	repo *Repository
+	repo  *Repository
+	store tasks.ObjectDeleter
 }
 
-func NewHandler(database *db.DB) *Handler {
-	return &Handler{repo: NewRepository(database)}
+// NewHandler builds the handler. store may be nil when object storage (R2) is
+// not configured; attachment objects are then left in place on delete.
+func NewHandler(database *db.DB, store tasks.ObjectDeleter) *Handler {
+	return &Handler{repo: NewRepository(database), store: store}
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router) {
@@ -334,9 +361,13 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
-	if err := h.repo.Delete(r.Context(), chi.URLParam(r, "id")); err != nil {
+	keys, err := h.repo.Delete(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
 		shared.WriteDBError(w, err)
 		return
+	}
+	if h.store != nil {
+		tasks.DeleteObjectsBestEffort(r.Context(), h.store, keys)
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]bool{"success": true})
 }
@@ -352,6 +383,45 @@ func ToSlug(name string) string {
 	value = slugDashRE.ReplaceAllString(value, "-")
 	value = strings.Trim(value, "-")
 	return value
+}
+
+// slugOrFallback returns ToSlug(name), or "org-" plus a short suffix derived
+// from the organization id when the name has no ASCII letters or digits
+// (e.g. "日本" or "!!!"), which would otherwise give an empty, unreachable slug.
+func slugOrFallback(name string, id string) string {
+	if slug := ToSlug(name); slug != "" {
+		return slug
+	}
+	suffix := strings.ToLower(strings.ReplaceAll(id, "-", ""))
+	suffix = slugReplaceRE.ReplaceAllString(suffix, "")
+	if len(suffix) > 8 {
+		suffix = suffix[:8]
+	}
+	if suffix == "" {
+		suffix = strings.ReplaceAll(shared.NewID(), "-", "")[:8]
+	}
+	return "org-" + suffix
+}
+
+const maxSlugAttempts = 1000
+
+// uniqueSlug returns base, or base with "-2", "-3", ... appended, choosing the
+// first candidate not used by an organization other than excludeID.
+func (r *Repository) uniqueSlug(ctx context.Context, base string, excludeID string) (string, error) {
+	for i := 1; i <= maxSlugAttempts; i++ {
+		candidate := base
+		if i > 1 {
+			candidate = fmt.Sprintf("%s-%d", base, i)
+		}
+		var count int
+		if err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM organizations WHERE slug = ? AND id != ?", candidate, excludeID).Scan(&count); err != nil {
+			return "", fmt.Errorf("check organization slug: %w", err)
+		}
+		if count == 0 {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("organization slug already exists")
 }
 
 func scanOrganization(scanner interface {

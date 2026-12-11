@@ -21,6 +21,10 @@ import (
 
 const sqliteDriver = "sqlite"
 
+// ErrBackupExists is returned by Run when the backup for this tier and period
+// (e.g. today's daily backup) has already been written.
+var ErrBackupExists = errors.New("backup already exists")
+
 type Options struct {
 	SQLitePath string
 	BackupDir  string
@@ -107,11 +111,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	base := backupBaseName(opts.Tier, opts.Now)
 	rawPath := filepath.Join(tierDir, base+".db")
 	gzipPath := rawPath + ".gz"
-	if _, err := os.Stat(rawPath); err == nil {
-		return nil, fmt.Errorf("backup already exists: %s", rawPath)
-	}
 	if _, err := os.Stat(gzipPath); err == nil {
-		return nil, fmt.Errorf("backup already exists: %s", gzipPath)
+		return nil, fmt.Errorf("%w: %s", ErrBackupExists, gzipPath)
+	}
+	if _, err := os.Stat(rawPath); err == nil {
+		// A raw file without its .gz is a leftover from an interrupted run,
+		// not a completed backup; surface it instead of silently skipping.
+		return nil, fmt.Errorf("incomplete backup already exists: %s", rawPath)
 	}
 
 	if _, err := db.ExecContext(ctx, "VACUUM INTO "+quoteSQLiteString(rawPath)); err != nil {

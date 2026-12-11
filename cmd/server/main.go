@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	_ "time/tzdata" // APP_TIMEZONE must work on hosts without system tzdata
 
 	"private-workspace/internal/ai"
 	"private-workspace/internal/auth"
@@ -29,6 +30,13 @@ func main() {
 	if err != nil {
 		logger.Fatalf("config error: %v", err)
 	}
+
+	// Calendar logic (dashboard "today", month boundaries, default dates) uses
+	// time.Local, and the VPS runs in UTC. Stored timestamps are formatted as
+	// UTC explicitly (shared.Now), so they are unaffected by this.
+	time.Local = cfg.Location
+	zoneName, zoneOffset := time.Now().Zone()
+	logger.Printf("timezone %s (%s, UTC%+.1fh)", cfg.AppTimezone, zoneName, float64(zoneOffset)/3600)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -83,7 +91,9 @@ func main() {
 		Repo:   cfg.GitNoteRepo,
 		Branch: cfg.GitHubBranch,
 	})
-	holidayClient := holidays.NewHTTPClient(cfg.MalaysiaState)
+	// The dashboard asks for holidays on every load; cache successful lookups
+	// per state/year so it does not wait on the upstream API each time.
+	holidayClient := holidays.NewCachedClient(holidays.NewHTTPClient(cfg.MalaysiaState), cfg.MalaysiaState, holidays.DefaultCacheTTL)
 	aiClient := ai.NewXAIClient(cfg.GrokAPIKey)
 	var r2Router server.R2Client
 	if r2Client != nil {
