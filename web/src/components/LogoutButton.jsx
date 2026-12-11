@@ -7,7 +7,12 @@ export default function LogoutButton({ style }) {
   const navigate = useNavigate()
 
   const handleLogout = async () => {
-    await logout()
+    try {
+      await logout()
+    } catch (err) {
+      alert('Logout failed: ' + err.message)
+      return
+    }
     navigate('/login', { replace: true })
   }
 
