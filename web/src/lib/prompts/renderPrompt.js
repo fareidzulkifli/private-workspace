@@ -1,7 +1,5 @@
 const variablePattern = /\{([a-zA-Z][a-zA-Z0-9_-]*)\}/g
 
-const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
 export const extractVariables = (body = '') => {
   const variables = []
   const seen = new Set()
@@ -34,12 +32,10 @@ export const renderPrompt = ({ body = '', values = {}, contextText = '' } = {}) 
     ...(hasContextVariable && contextText ? { context: contextText } : {}),
   }
 
-  let rendered = body
-
-  variables.forEach(variable => {
-    const pattern = new RegExp(`\\{${escapeRegExp(variable)}\\}`, 'g')
-    rendered = rendered.replace(pattern, mergedValues[variable] || '')
-  })
+  // Single pass with a replacer function: substituted values are never
+  // rescanned for {other} placeholders and `$` patterns are not interpreted.
+  let rendered = body.replace(variablePattern, (_, variable) =>
+    String((Object.hasOwn(mergedValues, variable) && mergedValues[variable]) || ''))
 
   if (contextText && !hasContextVariable) {
     rendered = `${rendered.trim()}\n\n---\nContext:\n${contextText}`
