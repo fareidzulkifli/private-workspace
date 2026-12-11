@@ -1089,6 +1089,67 @@ func TestTransactionDatesMustFallInsideTheirMonth(t *testing.T) {
 	}
 }
 
+func TestPatchRejectsNullForNonNullableFields(t *testing.T) {
+	repo, cleanup := newTestRepository(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := repo.CreateMonth(ctx, CreateMonthRequest{Month: "2026-05", OpeningBalanceCents: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := repo.CreateAllocation(ctx, "2026-05", CreateAllocationRequest{Name: "Work", BudgetedCents: 50000, CarryForward: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transaction, err := repo.CreateTransaction(ctx, "2026-05", CreateTransactionRequest{AllocationID: work.ID, AmountCents: 1000, Date: "2026-05-10", Rounded: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullPatch := func(field string) map[string]json.RawMessage {
+		return map[string]json.RawMessage{field: json.RawMessage("null")}
+	}
+	expectNullRejected := func(name string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "cannot be null") {
+			t.Fatalf("%s: err = %v, want \"cannot be null\" validation error", name, err)
+		}
+	}
+	_, err = repo.UpdateMonth(ctx, "2026-05", nullPatch("opening_balance_cents"))
+	expectNullRejected("month opening", err)
+	_, err = repo.UpdateMonth(ctx, "2026-05", nullPatch("wallet_balance_cents"))
+	expectNullRejected("month wallet", err)
+	_, err = repo.UpdateAllocation(ctx, work.ID, nullPatch("budgeted_cents"))
+	expectNullRejected("allocation budget", err)
+	_, err = repo.UpdateAllocation(ctx, work.ID, nullPatch("carry_forward"))
+	expectNullRejected("allocation carry_forward", err)
+	_, err = repo.UpdateAllocation(ctx, work.ID, nullPatch("sort_order"))
+	expectNullRejected("allocation sort_order", err)
+	_, err = repo.UpdateTransaction(ctx, transaction.ID, nullPatch("amount_cents"))
+	expectNullRejected("transaction amount", err)
+	_, err = repo.UpdateTransaction(ctx, transaction.ID, nullPatch("rounded"))
+	expectNullRejected("transaction rounded", err)
+
+	summary := mustSummary(t, repo, ctx, "2026-05")
+	if summary.Month.OpeningBalanceCents != 100000 || summary.WalletBalanceCents != 99000 || summary.VarianceCents != 0 {
+		t.Fatalf("summary changed by rejected null patches = %#v", summary)
+	}
+
+	// Genuinely nullable fields still accept null.
+	updated, err := repo.UpdateTransaction(ctx, transaction.ID, nullPatch("note"))
+	if err != nil || updated.Note != nil {
+		t.Fatalf("null note = %#v, %v", updated, err)
+	}
+	settings, err := repo.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	salary := incomeTemplateByName(t, settings.IncomeTemplates, "Salary")
+	template, err := repo.UpdateIncomeTemplate(ctx, salary.ID, nullPatch("default_day"))
+	if err != nil || template.DefaultDay != nil {
+		t.Fatalf("null default_day = %#v, %v", template, err)
+	}
+}
+
 func TestWriteErrorMapsStatusCodes(t *testing.T) {
 	repo, cleanup := newTestRepository(t)
 	defer cleanup()

@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"strings"
@@ -127,7 +128,17 @@ func optionalStringPtr(value *string) *string {
 	return &trimmed
 }
 
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+// parsePatchInt64 parses a non-nullable integer patch field. JSON null is
+// rejected (json.Unmarshal would otherwise leave the zero value in place).
+// Nullable fields use parsePatchOptionalInt instead.
 func parsePatchInt64(raw json.RawMessage, field string) (int64, error) {
+	if isJSONNull(raw) {
+		return 0, validationErrorf("%s cannot be null", field)
+	}
 	var value int64
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return 0, validationErrorf("%s must be an integer", field)
@@ -144,7 +155,7 @@ func parsePatchInt(raw json.RawMessage, field string) (int, error) {
 }
 
 func parsePatchOptionalInt(raw json.RawMessage, field string) (*int, error) {
-	if string(raw) == "null" {
+	if isJSONNull(raw) {
 		return nil, nil
 	}
 	value, err := parsePatchInt(raw, field)
@@ -154,7 +165,11 @@ func parsePatchOptionalInt(raw json.RawMessage, field string) (*int, error) {
 	return &value, nil
 }
 
+// parsePatchBool parses a non-nullable boolean patch field; JSON null is rejected.
 func parsePatchBool(raw json.RawMessage, field string) (bool, error) {
+	if isJSONNull(raw) {
+		return false, validationErrorf("%s cannot be null", field)
+	}
 	var value bool
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return false, validationErrorf("%s must be a boolean", field)
