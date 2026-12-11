@@ -166,11 +166,17 @@ func (r *Repository) Update(ctx context.Context, id string, patch map[string]jso
 			return Task{}, err
 		}
 	}
+	// statusChanged records a status transition in this patch. Clients such as
+	// the task modal PATCH the whole task, so the body carries the stale
+	// completed_at alongside the new status; on a transition the status wins
+	// and completed_at from the same patch is ignored.
+	statusChanged := false
 	if raw, ok := patch["status"]; ok {
 		status, err := shared.ParseRequiredString(raw)
 		if err != nil || status == "" {
 			return Task{}, errors.New("status is required")
 		}
+		statusChanged = status != current.Status
 		current.Status = status
 		if status == "Done" {
 			now := shared.Now()
@@ -197,7 +203,7 @@ func (r *Repository) Update(ctx context.Context, id string, patch map[string]jso
 			return Task{}, err
 		}
 	}
-	if raw, ok := patch["completed_at"]; ok {
+	if raw, ok := patch["completed_at"]; ok && !statusChanged {
 		completedAt, err := parseCompletedAt(raw)
 		if err != nil {
 			return Task{}, err
