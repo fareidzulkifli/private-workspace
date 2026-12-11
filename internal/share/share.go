@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
@@ -34,7 +35,25 @@ const (
 	publicShareRateWindow = time.Minute
 	downloadMaxFiles      = 64
 	downloadMaxBytes      = 50 << 20
+
+	// publicCacheControl is sent on public share responses. It is private so
+	// shared caches (CDN/Nginx) never store shared notes, which keeps
+	// revocation effective; browsers may reuse a response for 60 seconds.
+	publicCacheControl = "private, max-age=60"
+
+	publicShareNotFound   = "Share not found"
+	publicFileNotFound    = "File not found"
+	publicShareLoadFailed = "Unable to load shared notes"
 )
+
+// validationError carries a message that is safe to return to the client.
+type validationError struct {
+	message string
+}
+
+func (e validationError) Error() string { return e.message }
+
+func invalidInput(message string) error { return validationError{message: message} }
 
 var (
 	htmlMediaTagPattern   = regexp.MustCompile(`(?is)<(?:img|video|audio|source)\b[^>]*>`)
@@ -148,7 +167,7 @@ func (r *Repository) UpdateGitNoteShare(ctx context.Context, id string, patch ma
 	if raw, ok := patch["pathPrefix"]; ok {
 		var value string
 		if err := json.Unmarshal(raw, &value); err != nil {
-			return GitNoteShare{}, err
+			return GitNoteShare{}, invalidInput("pathPrefix must be a string")
 		}
 		current.PathPrefix, err = cleanPrefix(value)
 		if err != nil {
@@ -160,7 +179,7 @@ func (r *Repository) UpdateGitNoteShare(ctx context.Context, id string, patch ma
 		if string(raw) != "null" {
 			var text string
 			if err := json.Unmarshal(raw, &text); err != nil {
-				return GitNoteShare{}, err
+				return GitNoteShare{}, invalidInput("title must be a string or null")
 			}
 			value = &text
 		}
@@ -171,7 +190,7 @@ func (r *Repository) UpdateGitNoteShare(ctx context.Context, id string, patch ma
 		if string(raw) != "null" {
 			var text string
 			if err := json.Unmarshal(raw, &text); err != nil {
-				return GitNoteShare{}, err
+				return GitNoteShare{}, invalidInput("expiresAt must be a string or null")
 			}
 			value = &text
 		}
@@ -183,7 +202,7 @@ func (r *Repository) UpdateGitNoteShare(ctx context.Context, id string, patch ma
 	if raw, ok := patch["revoked"]; ok {
 		var revoked bool
 		if err := json.Unmarshal(raw, &revoked); err != nil {
-			return GitNoteShare{}, err
+			return GitNoteShare{}, invalidInput("revoked must be a boolean")
 		}
 		if revoked {
 			now := shared.Now()
@@ -271,10 +290,13 @@ type Handler struct {
 	repo          *Repository
 	client        gitnote.Client
 	publicLimiter *security.RequestLimiter
+	logger        *log.Logger
 }
 
 type HandlerOptions struct {
 	PublicLimiter *security.RequestLimiter
+	// Logger receives server-side error details; defaults to log.Default().
+	Logger *log.Logger
 }
 
 func NewHandler(database *db.DB, client gitnote.Client) *Handler {
@@ -286,7 +308,18 @@ func NewHandlerWithOptions(database *db.DB, client gitnote.Client, opts HandlerO
 	if limiter == nil {
 		limiter = security.NewRequestLimiter(publicShareRateLimit, publicShareRateWindow)
 	}
-	return &Handler{repo: NewRepository(database), client: client, publicLimiter: limiter}
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+	return &Handler{repo: NewRepository(database), client: client, publicLimiter: limiter, logger: logger}
+}
+
+func (h *Handler) logf(r *http.Request, format string, args ...any) {
+	if h.logger == nil {
+		return
+	}
+	h.logger.Printf("share: request_id=%s "+format, append([]any{httputil.RequestID(r)}, args...)...)
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router) {
@@ -303,7 +336,7 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 func (h *Handler) ListGitNoteShares(w http.ResponseWriter, r *http.Request) {
 	shares, err := h.repo.ListGitNoteShares(r.Context())
 	if err != nil {
-		shared.WriteDBError(w, err)
+		h.writeShareError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, shares)
@@ -317,7 +350,7 @@ func (h *Handler) CreateGitNoteShare(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := h.repo.CreateGitNoteShare(r.Context(), req)
 	if err != nil {
-		httputil.WriteError(w, http.StatusBadRequest, err.Error())
+		h.writeShareError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusCreated, resp)
@@ -331,7 +364,7 @@ func (h *Handler) UpdateGitNoteShare(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.UpdateGitNoteShare(r.Context(), chi.URLParam(r, "id"), patch)
 	if err != nil {
-		writeShareError(w, r, err)
+		h.writeShareError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, share)
@@ -339,7 +372,7 @@ func (h *Handler) UpdateGitNoteShare(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) RevokeGitNoteShare(w http.ResponseWriter, r *http.Request) {
 	if err := h.repo.RevokeGitNoteShare(r.Context(), chi.URLParam(r, "id")); err != nil {
-		writeShareError(w, r, err)
+		h.writeShareError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]bool{"success": true})
@@ -352,9 +385,10 @@ func (h *Handler) GetPublicShare(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.ActiveByToken(r.Context(), token)
 	if err != nil {
-		writePublicShareError(w, r, err)
+		h.writePublicShareError(w, r, err)
 		return
 	}
+	w.Header().Set("Cache-Control", publicCacheControl)
 	httputil.WriteJSON(w, http.StatusOK, share)
 }
 
@@ -365,19 +399,30 @@ func (h *Handler) PublicTree(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.ActiveByToken(r.Context(), token)
 	if err != nil {
-		writePublicShareError(w, r, err)
+		h.writePublicShareError(w, r, err)
 		return
 	}
 	if h.client == nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "GITHUB_PAT not configured")
+		h.logf(r, "public tree: GitHub client not configured")
+		httputil.WriteError(w, http.StatusInternalServerError, publicShareLoadFailed)
 		return
 	}
-	tree, err := h.client.Tree(r.Context())
+	tree, err := gitnote.FetchTree(r.Context(), h.client)
 	if err != nil {
-		httputil.WriteError(w, http.StatusInternalServerError, err.Error())
+		var httpErr gitnote.HTTPError
+		if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
+			httputil.WriteError(w, http.StatusNotFound, publicShareNotFound)
+			return
+		}
+		h.logf(r, "public tree failed: %v", err)
+		httputil.WriteError(w, http.StatusBadGateway, publicShareLoadFailed)
 		return
 	}
-	httputil.WriteJSON(w, http.StatusOK, map[string][]gitnote.TreeItem{"tree": gitnote.FilterTree(tree, share.PathPrefix)})
+	w.Header().Set("Cache-Control", publicCacheControl)
+	httputil.WriteJSON(w, http.StatusOK, gitnote.TreeResponse{
+		Tree:      gitnote.FilterTree(tree.Items, share.PathPrefix),
+		Truncated: tree.Truncated,
+	})
 }
 
 func (h *Handler) PublicRaw(w http.ResponseWriter, r *http.Request) {
@@ -387,7 +432,7 @@ func (h *Handler) PublicRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.ActiveByToken(r.Context(), token)
 	if err != nil {
-		writePublicShareError(w, r, err)
+		h.writePublicShareError(w, r, err)
 		return
 	}
 	filePath, err := gitnote.NormalizePath(r.URL.Query().Get("path"))
@@ -397,15 +442,16 @@ func (h *Handler) PublicRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	gitnote.SetRawSecurityHeaders(w)
 	if h.client == nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "GITHUB_PAT not configured")
+		h.logf(r, "public raw: GitHub client not configured")
+		httputil.WriteError(w, http.StatusInternalServerError, publicShareLoadFailed)
 		return
 	}
 	file, err := h.client.Raw(r.Context(), filePath)
 	if err != nil {
-		writePublicRawError(w, r, err)
+		h.writePublicRawError(w, r, err)
 		return
 	}
-	gitnote.WriteRaw(w, filePath, file)
+	gitnote.WriteRawWithCacheControl(w, filePath, file, publicCacheControl)
 }
 
 func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
@@ -415,7 +461,7 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.ActiveByToken(r.Context(), token)
 	if err != nil {
-		writePublicShareError(w, r, err)
+		h.writePublicShareError(w, r, err)
 		return
 	}
 	filePathValue := r.URL.Query().Get("path")
@@ -428,12 +474,13 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.client == nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "GITHUB_PAT not configured")
+		h.logf(r, "public download: GitHub client not configured")
+		httputil.WriteError(w, http.StatusInternalServerError, publicShareLoadFailed)
 		return
 	}
 	file, err := h.client.Raw(r.Context(), filePath)
 	if err != nil {
-		writePublicRawError(w, r, err)
+		h.writePublicRawError(w, r, err)
 		return
 	}
 	if !isMarkdownPath(filePath) {
@@ -441,7 +488,7 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.writeMarkdownBundle(w, r, filePath, file.Body); err != nil {
-		writePublicRawError(w, r, err)
+		h.writePublicRawError(w, r, err)
 	}
 }
 
@@ -542,7 +589,7 @@ func (h *Handler) writeMarkdownBundle(w http.ResponseWriter, r *http.Request, ma
 	filename = safeDownloadFilename(filename + ".zip")
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
-	w.Header().Set("Cache-Control", "s-maxage=300, stale-while-revalidate=60")
+	w.Header().Set("Cache-Control", publicCacheControl)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.Bytes())
 	return nil
@@ -552,7 +599,7 @@ func writeAttachment(w http.ResponseWriter, filePath string, file gitnote.RawFil
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
 		"filename": safeDownloadFilename(path.Base(filePath)),
 	}))
-	gitnote.WriteRaw(w, filePath, file)
+	gitnote.WriteRawWithCacheControl(w, filePath, file, publicCacheControl)
 }
 
 func markdownDependencyPaths(markdownPath string, body []byte) []string {
@@ -571,6 +618,9 @@ func markdownDependencyPaths(markdownPath string, body []byte) []string {
 }
 
 func extractMarkdownMediaRefs(markdown string) []string {
+	// References inside code or HTML comments are not rendered, so they must
+	// not grant public access to files outside the share prefix.
+	markdown = stripNonRenderedMarkdown(markdown)
 	refs := extractInlineMarkdownDestinations(markdown)
 	definitions := markdownReferenceDefinitions(markdown)
 	for _, match := range markdownRefUsePattern.FindAllStringSubmatch(markdown, -1) {
@@ -601,6 +651,328 @@ func extractMarkdownMediaRefs(markdown string) []string {
 		}
 	}
 	return refs
+}
+
+// stripNonRenderedMarkdown blanks out the parts of a markdown document that a
+// renderer shows as literal text or hides: fenced code blocks (``` and ~~~),
+// indented code blocks, inline code spans and HTML comments. It errs on the
+// side of removing too much, which can only make fewer files public.
+func stripNonRenderedMarkdown(markdown string) string {
+	markdown = strings.ReplaceAll(markdown, "\r\n", "\n")
+	markdown = strings.ReplaceAll(markdown, "\r", "\n")
+	return stripInlineCodeAndComments(stripCodeBlocks(markdown))
+}
+
+func stripCodeBlocks(markdown string) string {
+	lines := strings.Split(markdown, "\n")
+	var (
+		fenceChar       byte
+		fenceLen        int
+		fenceContainer  int // indent of the list item content holding the fence
+		fenceQuoteDepth int
+		prevParagraph   bool
+		prevBlank       = true
+		listIndentStack []int
+	)
+	for i, rawLine := range lines {
+		if fenceChar != 0 {
+			// Only a closing fence in the same container closes the block.
+			// Anything else keeps it open, which can only strip more.
+			line, depth := stripBlockquoteMarkers(rawLine, fenceQuoteDepth)
+			line = expandLeadingTabs(line)
+			indent := countLeadingSpaces(line)
+			if depth == fenceQuoteDepth && indent >= fenceContainer && indent-fenceContainer < 4 &&
+				isClosingFence(line[indent:], fenceChar, fenceLen) {
+				fenceChar = 0
+			}
+			lines[i] = ""
+			prevParagraph, prevBlank = false, false
+			continue
+		}
+
+		line, quoteDepth := stripBlockquoteMarkers(rawLine, -1)
+		line = expandLeadingTabs(line)
+		indent := countLeadingSpaces(line)
+		content := line[indent:]
+		blank := strings.TrimSpace(line) == ""
+		if blank {
+			prevParagraph, prevBlank = false, true
+			continue
+		}
+
+		if prevBlank {
+			// A less-indented line after a blank line closes deeper list items.
+			for len(listIndentStack) > 0 && indent < listIndentStack[len(listIndentStack)-1] {
+				listIndentStack = listIndentStack[:len(listIndentStack)-1]
+			}
+		}
+		base := 0
+		if n := len(listIndentStack); n > 0 && indent >= listIndentStack[n-1] {
+			base = listIndentStack[n-1]
+		}
+		relative := indent - base
+
+		if relative >= 4 && !prevParagraph {
+			lines[i] = "" // indented code block
+			prevBlank = false
+			continue
+		}
+		if ch, n, ok := openingFence(content); ok {
+			fenceChar, fenceLen, fenceContainer, fenceQuoteDepth = ch, n, base, quoteDepth
+			lines[i] = ""
+			prevParagraph, prevBlank = false, false
+			continue
+		}
+		thematicBreak := isThematicBreak(content)
+		if relative < 4 && !thematicBreak {
+			if contentIndent, ok := listItemContentIndent(line, indent); ok {
+				for len(listIndentStack) > 0 && listIndentStack[len(listIndentStack)-1] > indent {
+					listIndentStack = listIndentStack[:len(listIndentStack)-1]
+				}
+				listIndentStack = append(listIndentStack, contentIndent)
+				// A list item can start with a fence ("- ```"), possibly after
+				// nested list or blockquote markers on the same line.
+				if ch, n, depth, ok := listItemOpeningFence(line, contentIndent, &listIndentStack); ok {
+					fenceChar, fenceLen = ch, n
+					fenceContainer = listIndentStack[len(listIndentStack)-1]
+					fenceQuoteDepth = quoteDepth + depth
+					lines[i] = ""
+					prevParagraph, prevBlank = false, false
+					continue
+				}
+			}
+		}
+		prevParagraph = !isATXHeading(content) && !thematicBreak
+		prevBlank = false
+	}
+	return strings.Join(lines, "\n")
+}
+
+// stripBlockquoteMarkers removes up to max leading "> " markers (all of them
+// when max < 0) and reports how many were removed.
+func stripBlockquoteMarkers(line string, max int) (string, int) {
+	depth := 0
+	for max < 0 || depth < max {
+		trimmed := strings.TrimLeft(line, " ")
+		if len(line)-len(trimmed) > 3 || !strings.HasPrefix(trimmed, ">") {
+			break
+		}
+		line = strings.TrimPrefix(trimmed[1:], " ")
+		depth++
+	}
+	return line, depth
+}
+
+func expandLeadingTabs(line string) string {
+	if !strings.Contains(line, "\t") {
+		return line
+	}
+	var b strings.Builder
+	col := 0
+	i := 0
+	for ; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			b.WriteByte(' ')
+			col++
+		case '\t':
+			spaces := 4 - col%4
+			b.WriteString(strings.Repeat(" ", spaces))
+			col += spaces
+		default:
+			b.WriteString(line[i:])
+			return b.String()
+		}
+	}
+	return b.String()
+}
+
+func countLeadingSpaces(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " "))
+}
+
+func openingFence(content string) (byte, int, bool) {
+	if content == "" || (content[0] != '`' && content[0] != '~') {
+		return 0, 0, false
+	}
+	ch := content[0]
+	n := 0
+	for n < len(content) && content[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	if ch == '`' && strings.Contains(content[n:], "`") {
+		return 0, 0, false // inline code span, not a fence
+	}
+	return ch, n, true
+}
+
+func isClosingFence(content string, ch byte, minLen int) bool {
+	n := 0
+	for n < len(content) && content[n] == ch {
+		n++
+	}
+	return n >= minLen && strings.TrimSpace(content[n:]) == ""
+}
+
+var listMarkerPattern = regexp.MustCompile(`^([-+*]|[0-9]{1,9}[.)])( +|$)`)
+
+func listItemContentIndent(line string, indent int) (int, bool) {
+	match := listMarkerPattern.FindStringSubmatch(line[indent:])
+	if match == nil {
+		return 0, false
+	}
+	spaces := len(match[2])
+	if spaces == 0 || spaces > 4 {
+		spaces = 1
+	}
+	return indent + len(match[1]) + spaces, true
+}
+
+// listItemOpeningFence reports whether the content of a list item that starts
+// at column pos opens a fenced code block. Nested list items on the same line
+// are pushed onto stack; nested blockquote markers are counted in depth.
+func listItemOpeningFence(line string, pos int, stack *[]int) (byte, int, int, bool) {
+	depth := 0
+	for pos < len(line) {
+		rest := line[pos:]
+		lead := countLeadingSpaces(rest)
+		if lead >= 4 || lead == len(rest) {
+			return 0, 0, 0, false
+		}
+		if ch, n, ok := openingFence(rest[lead:]); ok {
+			return ch, n, depth, true
+		}
+		if rest[lead] == '>' {
+			depth++
+			pos += lead + 1
+			if pos < len(line) && line[pos] == ' ' {
+				pos++
+			}
+			continue
+		}
+		if isThematicBreak(rest[lead:]) {
+			return 0, 0, 0, false
+		}
+		contentIndent, ok := listItemContentIndent(line, pos+lead)
+		if !ok {
+			return 0, 0, 0, false
+		}
+		*stack = append(*stack, contentIndent)
+		pos = contentIndent
+	}
+	return 0, 0, 0, false
+}
+
+func isATXHeading(content string) bool {
+	n := 0
+	for n < len(content) && content[n] == '#' {
+		n++
+	}
+	return n >= 1 && n <= 6 && (n == len(content) || content[n] == ' ' || content[n] == '\t')
+}
+
+func isThematicBreak(content string) bool {
+	compact := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, content)
+	if len(compact) < 3 {
+		return false
+	}
+	ch := compact[0]
+	if ch != '-' && ch != '*' && ch != '_' {
+		return false
+	}
+	return strings.Count(compact, string(ch)) == len(compact)
+}
+
+// stripInlineCodeAndComments blanks inline code spans and HTML comments,
+// keeping newlines so line-anchored patterns still work.
+func stripInlineCodeAndComments(markdown string) string {
+	b := []byte(markdown)
+	// noCloserBefore[n] records that no closing run of n backticks exists
+	// before that offset, keeping unmatched backticks linear instead of
+	// rescanning the rest of the paragraph for every one of them.
+	noCloserBefore := map[int]int{}
+	for i := 0; i < len(b); {
+		switch {
+		case b[i] == '\\' && i+1 < len(b):
+			i += 2
+		case b[i] == '<' && strings.HasPrefix(markdown[i:], "<!--"):
+			stop := len(b)
+			if end := strings.Index(markdown[i+4:], "-->"); end >= 0 {
+				stop = i + 4 + end + 3
+			}
+			blankBytes(b, i, stop)
+			i = stop
+		case b[i] == '`':
+			n := backtickRun(b, i)
+			if i < noCloserBefore[n] {
+				i += n
+				continue
+			}
+			closing, searchedTo := findClosingBacktickRun(b, i+n, n)
+			if closing < 0 {
+				noCloserBefore[n] = searchedTo
+				i += n
+				continue
+			}
+			blankBytes(b, i, closing+n)
+			i = closing + n
+		default:
+			i++
+		}
+	}
+	return string(b)
+}
+
+func backtickRun(b []byte, start int) int {
+	n := 0
+	for start+n < len(b) && b[start+n] == '`' {
+		n++
+	}
+	return n
+}
+
+// findClosingBacktickRun finds a run of exactly n backticks, without crossing
+// a blank line (code spans cannot span paragraphs). When none is found it
+// returns -1 and the offset where the search stopped.
+func findClosingBacktickRun(b []byte, start int, n int) (int, int) {
+	for j := start; j < len(b); {
+		switch b[j] {
+		case '`':
+			m := backtickRun(b, j)
+			if m == n {
+				return j, j
+			}
+			j += m
+		case '\n':
+			k := j + 1
+			for k < len(b) && (b[k] == ' ' || b[k] == '\t') {
+				k++
+			}
+			if k >= len(b) || b[k] == '\n' {
+				return -1, k
+			}
+			j++
+		default:
+			j++
+		}
+	}
+	return -1, len(b)
+}
+
+func blankBytes(b []byte, start int, end int) {
+	for i := start; i < end && i < len(b); i++ {
+		if b[i] != '\n' {
+			b[i] = ' '
+		}
+	}
 }
 
 func markdownReferenceDefinitions(markdown string) map[string]string {
@@ -661,6 +1033,9 @@ func resolveMarkdownDependencyPath(markdownPath string, rawRef string) (string, 
 		return "", false
 	}
 	ref = stripURLSuffix(ref)
+	// Markdown destinations are URL-encoded (e.g. "my%20image.png"); decode
+	// exactly once. NormalizePath does not decode again. If the value is not
+	// valid percent-encoding (e.g. "<100% plan.png>"), use it literally.
 	if decoded, err := url.PathUnescape(ref); err == nil {
 		ref = decoded
 	}
@@ -718,9 +1093,16 @@ func isLocalDependencyRef(value string) bool {
 	if strings.HasPrefix(value, "//") {
 		return false
 	}
+	if urlSchemePattern.MatchString(value) {
+		return false
+	}
+	// A literal "%" that is not valid percent-encoding (e.g. "100% plan.png")
+	// makes url.Parse fail; such a value is still a local path.
 	parsed, err := url.Parse(value)
-	return err == nil && parsed.Scheme == ""
+	return err != nil || parsed.Scheme == ""
 }
+
+var urlSchemePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
 
 func stripURLSuffix(value string) string {
 	if idx := strings.IndexAny(value, "?#"); idx >= 0 {
@@ -769,9 +1151,13 @@ type createRequest struct {
 func cleanPrefix(value string) (string, error) {
 	value = strings.Trim(strings.TrimSpace(value), "/")
 	if value == "" {
-		return "", errors.New("pathPrefix is required")
+		return "", invalidInput("pathPrefix is required")
 	}
-	return gitnote.NormalizePath(value)
+	normalized, err := gitnote.NormalizePath(value)
+	if err != nil {
+		return "", invalidInput("pathPrefix is invalid")
+	}
+	return normalized, nil
 }
 
 func newShareToken(title *string, pathPrefix string) (string, error) {
@@ -847,7 +1233,7 @@ func parseExpiresAt(value *string) (*string, error) {
 	}
 	parsed, err := time.Parse(time.RFC3339, *value)
 	if err != nil {
-		return nil, errors.New("expiresAt must be an RFC3339 timestamp")
+		return nil, invalidInput("expiresAt must be an RFC3339 timestamp")
 	}
 	formatted := shared.FormatTime(parsed)
 	return &formatted, nil
@@ -889,19 +1275,26 @@ func scanGitNoteShare(scanner interface {
 	return share, nil
 }
 
-func writeShareError(w http.ResponseWriter, r *http.Request, err error) {
+// writeShareError handles errors on authenticated share management routes.
+func (h *Handler) writeShareError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, shared.ErrNotFound) {
 		httputil.NotFound(w, r)
 		return
 	}
-	httputil.WriteError(w, http.StatusBadRequest, err.Error())
+	var invalid validationError
+	if errors.As(err, &invalid) {
+		httputil.WriteError(w, http.StatusBadRequest, invalid.message)
+		return
+	}
+	h.logf(r, "share management failed: %v", err)
+	httputil.WriteError(w, http.StatusInternalServerError, "Internal server error")
 }
 
 func (h *Handler) allowPublicShareRequest(w http.ResponseWriter, r *http.Request, token string) bool {
 	if h.publicLimiter == nil {
 		return true
 	}
-	ip := httputil.ClientIP(r)
+	ip := security.LimiterNetwork(httputil.ClientIP(r))
 	if h.publicLimiter.Allow("share:ip:"+ip, "share:ip-token:"+ip+":"+shared.TokenHash(token)) {
 		return true
 	}
@@ -909,19 +1302,32 @@ func (h *Handler) allowPublicShareRequest(w http.ResponseWriter, r *http.Request
 	return false
 }
 
-func writePublicShareError(w http.ResponseWriter, r *http.Request, err error) {
+// writePublicShareError handles share lookup errors for anonymous clients.
+// Details (DB errors etc.) are logged, never returned.
+func (h *Handler) writePublicShareError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, shared.ErrNotFound) {
-		httputil.NotFound(w, r)
+		httputil.WriteError(w, http.StatusNotFound, publicShareNotFound)
 		return
 	}
-	httputil.WriteError(w, http.StatusInternalServerError, err.Error())
+	h.logf(r, "public share lookup failed: %v", err)
+	httputil.WriteError(w, http.StatusInternalServerError, publicShareLoadFailed)
 }
 
-func writePublicRawError(w http.ResponseWriter, r *http.Request, err error) {
+// writePublicRawError handles file fetch errors for anonymous clients. GitHub
+// errors may include the repository owner/name, so only generic messages are
+// returned.
+func (h *Handler) writePublicRawError(w http.ResponseWriter, r *http.Request, err error) {
 	var httpErr gitnote.HTTPError
-	if errors.As(err, &httpErr) && httpErr.Status == http.StatusRequestEntityTooLarge {
-		httputil.WriteError(w, http.StatusRequestEntityTooLarge, "File too large")
-		return
+	if errors.As(err, &httpErr) {
+		switch httpErr.Status {
+		case http.StatusRequestEntityTooLarge:
+			httputil.WriteError(w, http.StatusRequestEntityTooLarge, "File too large")
+			return
+		case http.StatusNotFound:
+			httputil.WriteError(w, http.StatusNotFound, publicFileNotFound)
+			return
+		}
 	}
-	httputil.NotFound(w, r)
+	h.logf(r, "public file fetch failed: %v", err)
+	httputil.WriteError(w, http.StatusBadGateway, publicShareLoadFailed)
 }

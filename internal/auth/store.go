@@ -33,10 +33,19 @@ type Session struct {
 	ExpiresAt  time.Time
 }
 
+// maxConcurrentPasswordVerifications bounds parallel Argon2id verifications.
+// Each one allocates the hash's memory cost (64 MiB by default), so unbounded
+// parallel logins could exhaust memory.
+const maxConcurrentPasswordVerifications = 2
+
+// verifyPasswordFunc is VerifyPassword; tests replace it to observe concurrency.
+var verifyPasswordFunc = VerifyPassword
+
 type Store struct {
-	db  *db.DB
-	ttl time.Duration
-	now func() time.Time
+	db        *db.DB
+	ttl       time.Duration
+	now       func() time.Time
+	verifySem chan struct{}
 }
 
 func NewStore(database *db.DB, ttl time.Duration) *Store {
@@ -44,9 +53,10 @@ func NewStore(database *db.DB, ttl time.Duration) *Store {
 		ttl = 168 * time.Hour
 	}
 	return &Store{
-		db:  database,
-		ttl: ttl,
-		now: time.Now,
+		db:        database,
+		ttl:       ttl,
+		now:       time.Now,
+		verifySem: make(chan struct{}, maxConcurrentPasswordVerifications),
 	}
 }
 
@@ -100,7 +110,10 @@ func (s *Store) VerifyAdminPassword(ctx context.Context, email string, password 
 	var passwordHash string
 	err := s.db.QueryRowContext(ctx, "SELECT id, email, password_hash FROM admin_users WHERE email = ?", email).Scan(&user.ID, &user.Email, &passwordHash)
 	if errors.Is(err, sql.ErrNoRows) {
-		if _, verifyErr := VerifyPassword(password, dummyPasswordHash); verifyErr != nil {
+		if _, verifyErr := s.verifyPassword(ctx, password, dummyPasswordHash); verifyErr != nil {
+			if isContextError(verifyErr) {
+				return User{}, false, verifyErr
+			}
 			return User{}, false, fmt.Errorf("verify dummy admin password: %w", verifyErr)
 		}
 		return User{}, false, ErrNotFound
@@ -108,11 +121,32 @@ func (s *Store) VerifyAdminPassword(ctx context.Context, email string, password 
 	if err != nil {
 		return User{}, false, fmt.Errorf("get admin credentials: %w", err)
 	}
-	ok, err := VerifyPassword(password, passwordHash)
+	ok, err := s.verifyPassword(ctx, password, passwordHash)
 	if err != nil {
+		if isContextError(err) {
+			return User{}, false, err
+		}
 		return User{}, false, fmt.Errorf("verify admin password: %w", err)
 	}
 	return user, ok, nil
+}
+
+// verifyPassword runs VerifyPassword while holding a slot of the bounded
+// verification semaphore. Waiting for a slot respects ctx cancellation.
+func (s *Store) verifyPassword(ctx context.Context, password string, encodedHash string) (bool, error) {
+	if s.verifySem != nil {
+		select {
+		case s.verifySem <- struct{}{}:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		defer func() { <-s.verifySem }()
+	}
+	return verifyPasswordFunc(password, encodedHash)
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (s *Store) CreateSession(ctx context.Context, userID string, userAgent string, ipAddress string) (Session, string, error) {
@@ -216,18 +250,26 @@ func HashSessionToken(rawToken string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// updateAdminHashIfNeeded stores a changed admin password hash and, in the
+// same transaction, deletes every existing session for that admin so cookies
+// issued under the old password stop working.
 func (s *Store) updateAdminHashIfNeeded(ctx context.Context, userID string, passwordHash string) error {
-	var existing string
-	if err := s.db.QueryRowContext(ctx, "SELECT password_hash FROM admin_users WHERE id = ?", userID).Scan(&existing); err != nil {
-		return fmt.Errorf("get admin password hash: %w", err)
-	}
-	if existing == passwordHash {
+	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+		var existing string
+		if err := tx.QueryRowContext(ctx, "SELECT password_hash FROM admin_users WHERE id = ?", userID).Scan(&existing); err != nil {
+			return fmt.Errorf("get admin password hash: %w", err)
+		}
+		if existing == passwordHash {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?", passwordHash, formatTime(s.now().UTC()), userID); err != nil {
+			return fmt.Errorf("update admin password hash: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ?", userID); err != nil {
+			return fmt.Errorf("delete admin sessions after password change: %w", err)
+		}
 		return nil
-	}
-	if _, err := s.db.ExecContext(ctx, "UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?", passwordHash, formatTime(s.now().UTC()), userID); err != nil {
-		return fmt.Errorf("update admin password hash: %w", err)
-	}
-	return nil
+	})
 }
 
 func (s *Store) userByID(ctx context.Context, userID string) (User, error) {

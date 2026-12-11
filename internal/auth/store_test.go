@@ -85,6 +85,45 @@ func TestBootstrapAdminUpdatesHash(t *testing.T) {
 	}
 }
 
+func TestBootstrapAdminPasswordChangeRevokesSessions(t *testing.T) {
+	ctx := context.Background()
+	store, database := newTestStore(t, time.Hour)
+	defer database.Close()
+
+	firstHash := testPasswordHash(t, "first")
+	user, err := store.BootstrapAdmin(ctx, "admin@example.com", firstHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, keptToken, err := store.CreateSession(ctx, user.ID, "agent", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Same hash on restart: sessions survive.
+	if _, err := store.BootstrapAdmin(ctx, "admin@example.com", firstHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SessionByToken(ctx, keptToken); err != nil {
+		t.Fatalf("unchanged hash should keep sessions: %v", err)
+	}
+
+	// Changed hash: every existing session is revoked.
+	if _, err := store.BootstrapAdmin(ctx, "admin@example.com", testPasswordHash(t, "second")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SessionByToken(ctx, keptToken); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stolen session should be revoked after password change, err=%v", err)
+	}
+	var count int
+	if err := database.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE user_id = ?", user.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("sessions remaining = %d", count)
+	}
+}
+
 func TestVerifyAdminPasswordMissingEmailUsesDummyHash(t *testing.T) {
 	ctx := context.Background()
 	store, database := newTestStore(t, time.Hour)
