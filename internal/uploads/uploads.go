@@ -118,6 +118,49 @@ func NewHandler(client Presigner) *Handler {
 	return &Handler{client: client}
 }
 
+// UploadKeyPrefix is the prefix of every object key handed out by Presign.
+const UploadKeyPrefix = "uploads/"
+
+const maxUploadExtLen = 16
+
+// uploadExt returns the filename's extension if it is short and purely
+// alphanumeric, so presigned keys always satisfy IsUploadKey.
+func uploadExt(filename string) string {
+	ext := strings.TrimPrefix(filepath.Ext(filename), ".")
+	if ext == "" || len(ext) > maxUploadExtLen {
+		return ""
+	}
+	for _, c := range ext {
+		if !isASCIIAlnum(c) {
+			return ""
+		}
+	}
+	return ext
+}
+
+// IsUploadKey reports whether key looks like an object key issued by Presign:
+// "uploads/" followed by exactly one safe path segment (ASCII letters, digits,
+// '.', '_' and '-', no further slashes and no "..").
+func IsUploadKey(key string) bool {
+	segment, ok := strings.CutPrefix(key, UploadKeyPrefix)
+	if !ok || segment == "" || len(segment) > 200 {
+		return false
+	}
+	if strings.Contains(segment, "..") || segment[0] == '.' {
+		return false
+	}
+	for _, c := range segment {
+		if !isASCIIAlnum(c) && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(c rune) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
 func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Post("/api/upload/presign", h.Presign)
 }
@@ -141,9 +184,8 @@ func (h *Handler) Presign(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusInternalServerError, "R2 client is not configured")
 		return
 	}
-	ext := strings.TrimPrefix(filepath.Ext(req.Filename), ".")
-	key := "uploads/" + shared.NewID()
-	if ext != "" {
+	key := UploadKeyPrefix + shared.NewID()
+	if ext := uploadExt(req.Filename); ext != "" {
 		key += "." + ext
 	}
 	url, err := h.client.PresignPutObject(r.Context(), key, req.ContentType, time.Hour)

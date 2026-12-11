@@ -15,6 +15,7 @@ import (
 	"private-workspace/internal/db"
 	"private-workspace/internal/httputil"
 	"private-workspace/internal/shared"
+	"private-workspace/internal/uploads"
 )
 
 type Task struct {
@@ -267,15 +268,30 @@ func parseCompletedAt(raw json.RawMessage) (*string, error) {
 	return &normalized, nil
 }
 
-func (r *Repository) Delete(ctx context.Context, id string) error {
-	result, err := r.db.ExecContext(ctx, "DELETE FROM tasks WHERE id = ?", id)
+// Delete removes the task (cascading to its attachment rows) and returns the
+// R2 object keys that are no longer referenced, for the caller to delete from
+// object storage once the transaction has committed.
+func (r *Repository) Delete(ctx context.Context, id string) ([]string, error) {
+	var orphaned []string
+	err := r.db.Tx(ctx, func(tx *sql.Tx) error {
+		keys, err := CollectAttachmentKeys(ctx, tx, "SELECT r2_key FROM task_attachments WHERE task_id = ?", id)
+		if err != nil {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, "DELETE FROM tasks WHERE id = ?", id)
+		if err != nil {
+			return fmt.Errorf("delete task: %w", err)
+		}
+		if ok, err := shared.QuerySingleResult(result); err == nil && !ok {
+			return shared.ErrNotFound
+		}
+		orphaned, err = UnreferencedKeys(ctx, tx, keys)
+		return err
+	})
 	if err != nil {
-		return fmt.Errorf("delete task: %w", err)
+		return nil, err
 	}
-	if ok, err := shared.QuerySingleResult(result); err == nil && !ok {
-		return shared.ErrNotFound
-	}
-	return nil
+	return orphaned, nil
 }
 
 func (r *Repository) ListAttachments(ctx context.Context, taskID string) ([]Attachment, error) {
@@ -307,6 +323,9 @@ func (r *Repository) CreateAttachment(ctx context.Context, taskID string, req At
 	req.MimeType = strings.TrimSpace(req.MimeType)
 	if req.Filename == "" || req.R2Key == "" || req.MimeType == "" || req.SizeBytes <= 0 {
 		return Attachment{}, errors.New("Missing attachment data")
+	}
+	if !uploads.IsUploadKey(req.R2Key) {
+		return Attachment{}, errors.New("Invalid attachment key")
 	}
 	now := shared.Now()
 	id := shared.NewID()
@@ -424,9 +443,13 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
-	if err := h.repo.Delete(r.Context(), chi.URLParam(r, "id")); err != nil {
+	keys, err := h.repo.Delete(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
 		shared.WriteDBError(w, err)
 		return
+	}
+	if h.store != nil {
+		DeleteObjectsBestEffort(r.Context(), h.store, keys)
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]bool{"success": true})
 }
@@ -473,6 +496,10 @@ func (h *Handler) DeleteAttachment(w http.ResponseWriter, r *http.Request) {
 	attachment, err := h.repo.GetAttachment(r.Context(), attachmentID)
 	if err != nil {
 		shared.WriteDBError(w, err)
+		return
+	}
+	if attachment.TaskID != chi.URLParam(r, "id") {
+		httputil.NotFound(w, r)
 		return
 	}
 	if h.store != nil {

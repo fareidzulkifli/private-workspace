@@ -17,6 +17,7 @@ import (
 	"private-workspace/internal/db"
 	"private-workspace/internal/httputil"
 	"private-workspace/internal/shared"
+	"private-workspace/internal/tasks"
 )
 
 type Organization struct {
@@ -160,15 +161,30 @@ func (r *Repository) Update(ctx context.Context, id string, patch map[string]jso
 	return r.Get(ctx, id)
 }
 
-func (r *Repository) Delete(ctx context.Context, id string) error {
-	result, err := r.db.ExecContext(ctx, "DELETE FROM organizations WHERE id = ?", id)
+// Delete removes the organization (cascading to its tasks and their attachment
+// rows) and returns the R2 object keys that are no longer referenced, for the
+// caller to delete from object storage once the transaction has committed.
+func (r *Repository) Delete(ctx context.Context, id string) ([]string, error) {
+	var orphaned []string
+	err := r.db.Tx(ctx, func(tx *sql.Tx) error {
+		keys, err := tasks.CollectAttachmentKeys(ctx, tx, `SELECT a.r2_key FROM task_attachments a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id WHERE p.org_id = ?`, id)
+		if err != nil {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, "DELETE FROM organizations WHERE id = ?", id)
+		if err != nil {
+			return fmt.Errorf("delete organization: %w", err)
+		}
+		if ok, err := shared.QuerySingleResult(result); err == nil && !ok {
+			return shared.ErrNotFound
+		}
+		orphaned, err = tasks.UnreferencedKeys(ctx, tx, keys)
+		return err
+	})
 	if err != nil {
-		return fmt.Errorf("delete organization: %w", err)
+		return nil, err
 	}
-	if ok, err := shared.QuerySingleResult(result); err == nil && !ok {
-		return shared.ErrNotFound
-	}
-	return nil
+	return orphaned, nil
 }
 
 func (r *Repository) Nav(ctx context.Context) ([]NavOrganization, error) {
@@ -241,11 +257,14 @@ func (r *Repository) Nav(ctx context.Context) ([]NavOrganization, error) {
 }
 
 type Handler struct {
-	repo *Repository
+	repo  *Repository
+	store tasks.ObjectDeleter
 }
 
-func NewHandler(database *db.DB) *Handler {
-	return &Handler{repo: NewRepository(database)}
+// NewHandler builds the handler. store may be nil when object storage (R2) is
+// not configured; attachment objects are then left in place on delete.
+func NewHandler(database *db.DB, store tasks.ObjectDeleter) *Handler {
+	return &Handler{repo: NewRepository(database), store: store}
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router) {
@@ -334,9 +353,13 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
-	if err := h.repo.Delete(r.Context(), chi.URLParam(r, "id")); err != nil {
+	keys, err := h.repo.Delete(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
 		shared.WriteDBError(w, err)
 		return
+	}
+	if h.store != nil {
+		tasks.DeleteObjectsBestEffort(r.Context(), h.store, keys)
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]bool{"success": true})
 }
