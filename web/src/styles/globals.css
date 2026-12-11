@@ -7492,3 +7492,73 @@ body:has(.gitnote-page) {
     -webkit-overflow-scrolling: touch;
   }
 }
+
+/* ── GitNote pinned files ── */
+.gn-pinned-section {
+  border-bottom: 1px solid var(--gn-border);
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+}
+.gn-pinned-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--gn-text-3);
+  padding: 6px 14px 4px;
+}
+.gn-pinned-item.missing {
+  opacity: 0.5;
+  cursor: default;
+}
+.gn-tree-pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  margin: -2px -4px -2px 0;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--gn-text-3);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, color 0.12s, background 0.12s;
+}
+.gitnote-tree-item:hover .gn-tree-pin,
+.gn-tree-pin:focus-visible,
+.gn-tree-pin.pinned {
+  opacity: 1;
+}
+.gn-tree-pin:hover {
+  color: var(--gn-text-hi);
+  background: var(--gn-active);
+}
+.gn-tree-pin.pinned {
+  color: var(--gn-accent);
+}
+/* Touch screens have no hover: keep the pin control faintly visible. */
+@media (hover: none) {
+  .gn-tree-pin { opacity: 0.45; }
+  .gn-tree-pin.pinned { opacity: 1; }
+}
+.gn-pin-btn {
+  padding: 4px 7px;
+  color: var(--gn-text-2);
+  border-color: var(--gn-border-hi);
+}
+.gn-pin-btn.pinned {
+  color: var(--gn-accent);
+  border-color: var(--gn-accent);
+}
+
+/* The mobile file drawer opens below the GitNote bar; start its backdrop there
+   too so the bar (with the close button) stays visible instead of blurred. */
+@media (max-width: 768px) {
+  .gitnote-body > .sidebar-backdrop {
+    top: 44px;
+  }
+}

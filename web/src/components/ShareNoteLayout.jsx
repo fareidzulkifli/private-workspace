@@ -4,10 +4,11 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { LogIn } from 'lucide-react'
 import GitNoteViewer from './GitNoteViewer'
+import { useGitNoteTheme } from '../lib/gitnoteTheme'
 import { decodePathSegments } from '../lib/gitnotePath'
 
 export default function ShareNoteLayout({ token, filePath }) {
-  const [theme, setTheme] = useState('light')
+  const [theme, toggleTheme] = useGitNoteTheme()
   const [selectedPath, setSelectedPath] = useState(filePath)
   const rawBase = `/api/share/gitnote/${encodeURIComponent(token)}/raw`
   const downloadBase = `/api/share/gitnote/${encodeURIComponent(token)}/download`
@@ -64,7 +65,7 @@ export default function ShareNoteLayout({ token, filePath }) {
           downloadBase={downloadBase}
           disableShare
           showBreadcrumbs={false}
-          onToggleTheme={() => setTheme(t => t === 'dark' ? 'light' : 'dark')}
+          onToggleTheme={toggleTheme}
         />
       </div>
     </div>

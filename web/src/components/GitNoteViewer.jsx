@@ -19,7 +19,7 @@ import xml from 'highlight.js/lib/languages/xml'
 import yaml from 'highlight.js/lib/languages/yaml'
 import 'highlight.js/styles/atom-one-dark.css'
 import mammothUrl from 'mammoth/mammoth.browser.min.js?url'
-import { FileText, Loader2, AlertCircle, Download, ChevronRight, Share2, Check, PanelRight, Sun, Moon } from 'lucide-react'
+import { FileText, Loader2, AlertCircle, Download, ChevronRight, Share2, Check, PanelRight, Sun, Moon, Pin, PinOff } from 'lucide-react'
 import { apiFetch } from '../lib/api'
 
 const TEXT_EXTENSIONS  = new Set(['md', 'txt', 'js', 'ts', 'jsx', 'tsx', 'py', 'json', 'yaml', 'yml', 'toml', 'sh', 'css', 'html', 'xml', 'csv', 'sql'])
@@ -208,7 +208,7 @@ async function copyToClipboard(text) {
   }
 }
 
-export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisible, theme, onToggleTheme, rawBase = '/api/gitnote/raw', downloadBase = null, disableShare = false, showBreadcrumbs = true }) {
+export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisible, theme, onToggleTheme, rawBase = '/api/gitnote/raw', downloadBase = null, disableShare = false, showBreadcrumbs = true, isPinned = false, onTogglePin = null }) {
   const [content, setContent]           = useState(null)
   const [rendered, setRendered]         = useState(null) // { type: 'docx'|'excel', html?, sheets? }
   const [activeSheet, setActiveSheet]   = useState(0)
@@ -452,6 +452,18 @@ export default function GitNoteViewer({ filePath, onToggleExplorer, explorerVisi
       <div className="gitnote-viewer-header">
         {showBreadcrumbs && <Breadcrumb path={filePath} />}
         <div className="gn-header-actions">
+          {onTogglePin && (
+            <button
+              type="button"
+              onClick={() => onTogglePin(filePath)}
+              className={`gn-share-btn gn-pin-btn ${isPinned ? 'pinned' : ''}`}
+              title={isPinned ? 'Unpin file' : 'Pin file'}
+              aria-label={isPinned ? 'Unpin file' : 'Pin file'}
+              aria-pressed={isPinned}
+            >
+              {isPinned ? <PinOff size={12} /> : <Pin size={12} />}
+            </button>
+          )}
           {!disableShare && (
             <button
               onClick={handleShare}

@@ -77,6 +77,7 @@ func NewRouter(cfg Config) http.Handler {
 		uploads.NewHandler(cfg.R2).RegisterRoutes(r)
 		prompts.NewHandler(cfg.DB).RegisterRoutes(r)
 		gitnote.NewHandler(cfg.GitNote).RegisterRoutes(r)
+		gitnote.NewPinsHandler(cfg.DB).RegisterRoutes(r)
 		holidays.NewHandler(cfg.Holidays, cfg.HolidayState).RegisterRoutes(r)
 		ai.NewHandler(cfg.AI).RegisterRoutes(r)
 		dashboard.NewHandler(cfg.DB, cfg.Holidays, cfg.HolidayState).RegisterRoutes(r)

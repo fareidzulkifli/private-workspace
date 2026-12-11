@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useEffect } from 'react'
-import { Folder, FolderOpen, FileText, File, Loader2, AlertCircle, FileCode, FileImage, FileSpreadsheet, FileArchive, FileAudio, FileVideo, FileType, Search } from 'lucide-react'
+import { Folder, FolderOpen, FileText, File, Loader2, AlertCircle, FileCode, FileImage, FileSpreadsheet, FileArchive, FileAudio, FileVideo, FileType, Search, Pin, PinOff } from 'lucide-react'
 
 function isHidden(filePath) {
   const segments = filePath.split('/')
@@ -87,7 +87,26 @@ function getFileIcon(name) {
   }
 }
 
-function TreeNode({ name, node, depth, selectedPath, onSelect, defaultOpen }) {
+function PinToggle({ path, pinned, onTogglePin }) {
+  if (!onTogglePin) return null
+  return (
+    <button
+      type="button"
+      className={`gn-tree-pin ${pinned ? 'pinned' : ''}`}
+      title={pinned ? 'Unpin' : 'Pin'}
+      aria-label={pinned ? 'Unpin file' : 'Pin file'}
+      aria-pressed={pinned}
+      onClick={event => {
+        event.stopPropagation()
+        onTogglePin(path)
+      }}
+    >
+      {pinned ? <PinOff size={12} /> : <Pin size={12} />}
+    </button>
+  )
+}
+
+function TreeNode({ name, node, depth, selectedPath, onSelect, defaultOpen, pinnedSet, onTogglePin }) {
   const [open, setOpen] = useState(defaultOpen)
 
   if (node.__type === 'file') {
@@ -101,6 +120,7 @@ function TreeNode({ name, node, depth, selectedPath, onSelect, defaultOpen }) {
       >
         {getFileIcon(name)}
         <span className="gitnote-tree-label">{name}</span>
+        <PinToggle path={node.__path} pinned={!!pinnedSet?.has(node.__path)} onTogglePin={onTogglePin} />
       </div>
     )
   }
@@ -134,6 +154,8 @@ function TreeNode({ name, node, depth, selectedPath, onSelect, defaultOpen }) {
                 selectedPath={selectedPath}
                 onSelect={onSelect}
                 defaultOpen={false}
+                pinnedSet={pinnedSet}
+                onTogglePin={onTogglePin}
               />
             ))}
         </div>
@@ -142,7 +164,7 @@ function TreeNode({ name, node, depth, selectedPath, onSelect, defaultOpen }) {
   )
 }
 
-export default function GitNoteExplorer({ selectedPath, onSelect, treeUrl = '/api/gitnote/tree', showSearch = true }) {
+export default function GitNoteExplorer({ selectedPath, onSelect, treeUrl = '/api/gitnote/tree', showSearch = true, pins = [], onTogglePin = null }) {
   const [rawFiles, setRawFiles] = useState(null)
   const [tree, setTree] = useState(null)
   const [error, setError] = useState(null)
@@ -178,6 +200,8 @@ export default function GitNoteExplorer({ selectedPath, onSelect, treeUrl = '/ap
     )
   }
 
+  const pinnedSet = new Set(pins)
+  const knownPaths = new Set(rawFiles.map(f => f.path))
   let content = null
 
   if (showSearch && searchQuery) {
@@ -210,6 +234,7 @@ export default function GitNoteExplorer({ selectedPath, onSelect, treeUrl = '/ap
                   {f.path}
                 </span>
               </div>
+              <PinToggle path={f.path} pinned={pinnedSet.has(f.path)} onTogglePin={onTogglePin} />
             </div>
           )
         })}
@@ -219,8 +244,31 @@ export default function GitNoteExplorer({ selectedPath, onSelect, treeUrl = '/ap
       </div>
     )
   } else {
+    const pinnedPaths = pins.filter(path => knownPaths.has(path) || !isHidden(path))
     content = (
       <div className="gitnote-tree-root">
+        {onTogglePin && pinnedPaths.length > 0 && (
+          <div className="gn-pinned-section">
+            <div className="gn-pinned-label">Pinned</div>
+            {pinnedPaths.map(path => {
+              const name = path.split('/').pop()
+              const missing = !knownPaths.has(path)
+              return (
+                <div
+                  key={path}
+                  className={`gitnote-tree-item gn-pinned-item ${selectedPath === path ? 'selected' : ''} ${missing ? 'missing' : ''}`}
+                  style={{ paddingLeft: '14px' }}
+                  onClick={() => { if (!missing) onSelect(path) }}
+                  title={missing ? `${path} (no longer in the repository)` : path}
+                >
+                  {getFileIcon(name)}
+                  <span className="gitnote-tree-label">{name}</span>
+                  <PinToggle path={path} pinned onTogglePin={onTogglePin} />
+                </div>
+              )
+            })}
+          </div>
+        )}
         {Object.entries(tree)
           .sort(([, a], [, b]) => {
             if (a.__type === b.__type) return 0
@@ -235,6 +283,8 @@ export default function GitNoteExplorer({ selectedPath, onSelect, treeUrl = '/ap
               selectedPath={selectedPath}
               onSelect={onSelect}
               defaultOpen={false}
+              pinnedSet={pinnedSet}
+              onTogglePin={onTogglePin}
             />
           ))}
       </div>
