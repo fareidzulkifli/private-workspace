@@ -3,6 +3,7 @@ package holidays
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -69,23 +70,32 @@ func NewHTTPClient(defaultState string) *HTTPClient {
 }
 
 func (c *HTTPClient) FetchMalaysiaHolidays(ctx context.Context, state string, year int) Response {
+	resp, _ := c.Fetch(ctx, state, year)
+	return resp
+}
+
+// Fetch is like FetchMalaysiaHolidays but also reports whether the upstream
+// request failed, so callers such as CachedClient can avoid caching failures.
+// On error the returned Response is still usable (empty holiday list).
+func (c *HTTPClient) Fetch(ctx context.Context, state string, year int) (Response, error) {
 	if c == nil {
-		return Response{State: normalizeState(state), Year: normalizeYear(year), Holidays: []Holiday{}}
+		return Response{State: normalizeState(state), Year: normalizeYear(year), Holidays: []Holiday{}}, errors.New("holiday client is nil")
 	}
 	state = normalizeStateWithDefault(state, c.defaultState)
 	year = normalizeYear(year)
+	empty := Response{State: state, Year: year, Holidays: []Holiday{}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/%s/%d.json", apiBase, state, year), nil)
 	if err != nil {
-		return Response{State: state, Year: year, Holidays: []Holiday{}}
+		return empty, err
 	}
 	req.Header.Set("Accept", "application/json")
 	res, err := c.client.Do(req)
 	if err != nil {
-		return Response{State: state, Year: year, Holidays: []Holiday{}}
+		return empty, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return Response{State: state, Year: year, Holidays: []Holiday{}}
+		return empty, fmt.Errorf("holiday API returned status %d", res.StatusCode)
 	}
 	var upstream []struct {
 		Date        string `json:"date"`
@@ -94,7 +104,7 @@ func (c *HTTPClient) FetchMalaysiaHolidays(ctx context.Context, state string, ye
 		IsMandatory bool   `json:"is_mandatory"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&upstream); err != nil {
-		return Response{State: state, Year: year, Holidays: []Holiday{}}
+		return empty, fmt.Errorf("decode holiday API response: %w", err)
 	}
 	holidays := make([]Holiday, 0, len(upstream))
 	for _, item := range upstream {
@@ -102,7 +112,7 @@ func (c *HTTPClient) FetchMalaysiaHolidays(ctx context.Context, state string, ye
 			holidays = append(holidays, holiday)
 		}
 	}
-	return Response{State: state, Year: year, Holidays: holidays}
+	return Response{State: state, Year: year, Holidays: holidays}, nil
 }
 
 type Handler struct {

@@ -91,7 +91,9 @@ func main() {
 		Repo:   cfg.GitNoteRepo,
 		Branch: cfg.GitHubBranch,
 	})
-	holidayClient := holidays.NewHTTPClient(cfg.MalaysiaState)
+	// The dashboard asks for holidays on every load; cache successful lookups
+	// per state/year so it does not wait on the upstream API each time.
+	holidayClient := holidays.NewCachedClient(holidays.NewHTTPClient(cfg.MalaysiaState), cfg.MalaysiaState, holidays.DefaultCacheTTL)
 	aiClient := ai.NewXAIClient(cfg.GrokAPIKey)
 	var r2Router server.R2Client
 	if r2Client != nil {
