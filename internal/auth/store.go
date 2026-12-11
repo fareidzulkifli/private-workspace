@@ -250,18 +250,26 @@ func HashSessionToken(rawToken string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// updateAdminHashIfNeeded stores a changed admin password hash and, in the
+// same transaction, deletes every existing session for that admin so cookies
+// issued under the old password stop working.
 func (s *Store) updateAdminHashIfNeeded(ctx context.Context, userID string, passwordHash string) error {
-	var existing string
-	if err := s.db.QueryRowContext(ctx, "SELECT password_hash FROM admin_users WHERE id = ?", userID).Scan(&existing); err != nil {
-		return fmt.Errorf("get admin password hash: %w", err)
-	}
-	if existing == passwordHash {
+	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+		var existing string
+		if err := tx.QueryRowContext(ctx, "SELECT password_hash FROM admin_users WHERE id = ?", userID).Scan(&existing); err != nil {
+			return fmt.Errorf("get admin password hash: %w", err)
+		}
+		if existing == passwordHash {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?", passwordHash, formatTime(s.now().UTC()), userID); err != nil {
+			return fmt.Errorf("update admin password hash: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ?", userID); err != nil {
+			return fmt.Errorf("delete admin sessions after password change: %w", err)
+		}
 		return nil
-	}
-	if _, err := s.db.ExecContext(ctx, "UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?", passwordHash, formatTime(s.now().UTC()), userID); err != nil {
-		return fmt.Errorf("update admin password hash: %w", err)
-	}
-	return nil
+	})
 }
 
 func (s *Store) userByID(ctx context.Context, userID string) (User, error) {
