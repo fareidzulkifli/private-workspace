@@ -629,3 +629,34 @@ func FuzzStripNonRenderedMarkdown(f *testing.F) {
 		_ = markdownDependencyPaths("notes/doc.md", []byte(markdown))
 	})
 }
+
+func TestPublicShareLimiterGroupsIPv6By64(t *testing.T) {
+	client := &fakeGitNoteClient{raw: map[string][]byte{"notes/private/b.md": []byte("# B")}}
+	repo, router, cleanup := newShareTestRouter(t, client, HandlerOptions{
+		PublicLimiter: security.NewRequestLimiter(2, time.Minute),
+	})
+	defer cleanup()
+	created, err := repo.CreateGitNoteShare(context.Background(), createRequest{PathPrefix: "notes/private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "/api/share/gitnote/" + url.PathEscape(created.Token)
+	request := func(remote string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = remote
+		router.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for i, remote := range []string{"[2001:db8:1:2::1]:1000", "[2001:db8:1:2::2]:1000"} {
+		if code := request(remote); code != http.StatusOK {
+			t.Fatalf("request %d status = %d", i+1, code)
+		}
+	}
+	if code := request("[2001:db8:1:2::3]:1000"); code != http.StatusTooManyRequests {
+		t.Fatalf("same /64 should be limited, status = %d", code)
+	}
+	if code := request("[2001:db8:1:3::1]:1000"); code != http.StatusOK {
+		t.Fatalf("different /64 status = %d", code)
+	}
+}

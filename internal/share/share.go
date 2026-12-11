@@ -1294,7 +1294,7 @@ func (h *Handler) allowPublicShareRequest(w http.ResponseWriter, r *http.Request
 	if h.publicLimiter == nil {
 		return true
 	}
-	ip := httputil.ClientIP(r)
+	ip := security.LimiterNetwork(httputil.ClientIP(r))
 	if h.publicLimiter.Allow("share:ip:"+ip, "share:ip-token:"+ip+":"+shared.TokenHash(token)) {
 		return true
 	}
