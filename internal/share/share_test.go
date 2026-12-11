@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -255,6 +257,108 @@ func TestPublicShareLimiterAppliesAcrossPublicEndpoints(t *testing.T) {
 	}
 }
 
+func TestPublicShareResponsesUsePrivateShortCache(t *testing.T) {
+	client := &fakeGitNoteClient{
+		tree: []gitnote.TreeItem{{Path: "notes/private/b.md", Size: 3}},
+		raw: map[string][]byte{
+			"notes/private/b.md":      []byte("# B ![x](x.png)"),
+			"notes/private/x.png":     []byte("png"),
+			"notes/private/image.png": []byte("png"),
+		},
+	}
+	repo, router, cleanup := newShareTestRouter(t, client, HandlerOptions{})
+	defer cleanup()
+	created, err := repo.CreateGitNoteShare(context.Background(), createRequest{PathPrefix: "notes/private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/share/gitnote/" + url.PathEscape(created.Token)
+
+	for _, target := range []string{
+		base,
+		base + "/tree",
+		base + "/raw?path=" + url.QueryEscape("notes/private/b.md"),
+		base + "/download?path=" + url.QueryEscape("notes/private/b.md"),
+		base + "/download?path=" + url.QueryEscape("notes/private/image.png"),
+	} {
+		rec := performShareRequest(router, http.MethodGet, target)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d body=%s", target, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "private, max-age=60" {
+			t.Fatalf("%s Cache-Control = %q", target, got)
+		}
+	}
+}
+
+func TestPublicShareErrorsDoNotLeakDetails(t *testing.T) {
+	client := &fakeGitNoteClient{}
+	var logs bytes.Buffer
+	repo, router, cleanup := newShareTestRouter(t, client, HandlerOptions{Logger: log.New(&logs, "", 0)})
+	created, err := repo.CreateGitNoteShare(context.Background(), createRequest{PathPrefix: "notes/private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/share/gitnote/" + url.PathEscape(created.Token)
+	secret := "https://raw.githubusercontent.com/secret-owner/secret-repo/main/notes/private/b.md"
+
+	assertBody := func(rec *httptest.ResponseRecorder, status int, message string) {
+		t.Helper()
+		if rec.Code != status {
+			t.Fatalf("status = %d want %d body=%s", rec.Code, status, rec.Body.String())
+		}
+		if want := `{"error":"` + message + `"}`; strings.TrimSpace(rec.Body.String()) != want {
+			t.Fatalf("body = %s want %s", rec.Body.String(), want)
+		}
+	}
+
+	// GitHub 404 -> 404 with a generic message.
+	client.rawErr = gitnote.HTTPError{Status: http.StatusNotFound, Message: "File not found"}
+	assertBody(performShareRequest(router, http.MethodGet, base+"/raw?path="+url.QueryEscape("notes/private/b.md")), http.StatusNotFound, "File not found")
+	assertBody(performShareRequest(router, http.MethodGet, base+"/download?path="+url.QueryEscape("notes/private/b.md")), http.StatusNotFound, "File not found")
+
+	// Transport errors with repository details -> generic 502.
+	client.rawErr = errors.New("GitHub raw fetch: Get " + secret + ": dial tcp: timeout")
+	assertBody(performShareRequest(router, http.MethodGet, base+"/raw?path="+url.QueryEscape("notes/private/b.md")), http.StatusBadGateway, "Unable to load shared notes")
+
+	client.treeErr = errors.New("GitHub tree API: Get https://api.github.com/repos/secret-owner/secret-repo/git/trees/main")
+	assertBody(performShareRequest(router, http.MethodGet, base+"/tree"), http.StatusBadGateway, "Unable to load shared notes")
+	client.treeErr = gitnote.HTTPError{Status: http.StatusNotFound, Message: "Not found"}
+	assertBody(performShareRequest(router, http.MethodGet, base+"/tree"), http.StatusNotFound, "Share not found")
+
+	assertBody(performShareRequest(router, http.MethodGet, "/api/share/gitnote/missing-token"), http.StatusNotFound, "Share not found")
+
+	if !strings.Contains(logs.String(), "secret-owner") {
+		t.Fatalf("expected details to be logged server-side, logs=%q", logs.String())
+	}
+
+	// Database errors are not echoed to anonymous clients.
+	cleanup()
+	rec := performShareRequest(router, http.MethodGet, base)
+	assertBody(rec, http.StatusInternalServerError, "Unable to load shared notes")
+}
+
+func TestShareManagementErrors(t *testing.T) {
+	_, router, cleanup := newShareTestRouter(t, &fakeGitNoteClient{}, HandlerOptions{Logger: log.New(io.Discard, "", 0)})
+	defer cleanup()
+
+	for _, tt := range []struct {
+		body    string
+		message string
+	}{
+		{`{"pathPrefix":""}`, "pathPrefix is required"},
+		{`{"pathPrefix":"../secret"}`, "pathPrefix is invalid"},
+		{`{"pathPrefix":"notes","expiresAt":"tomorrow"}`, "expiresAt must be an RFC3339 timestamp"},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/shares/gitnote", strings.NewReader(tt.body))
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tt.message) {
+			t.Fatalf("%s -> %d %s", tt.body, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 func newShareTestRouter(t *testing.T, client gitnote.Client, opts HandlerOptions) (*Repository, http.Handler, func()) {
 	t.Helper()
 	database, err := db.Open(context.Background(), db.Config{
@@ -332,14 +436,22 @@ type fakeGitNoteClient struct {
 	tree     []gitnote.TreeItem
 	raw      map[string][]byte
 	rawCalls int
+	treeErr  error
+	rawErr   error
 }
 
 func (f *fakeGitNoteClient) Tree(ctx context.Context) ([]gitnote.TreeItem, error) {
+	if f.treeErr != nil {
+		return nil, f.treeErr
+	}
 	return f.tree, nil
 }
 
 func (f *fakeGitNoteClient) Raw(ctx context.Context, filePath string) (gitnote.RawFile, error) {
 	f.rawCalls++
+	if f.rawErr != nil {
+		return gitnote.RawFile{}, f.rawErr
+	}
 	normalized, err := gitnote.NormalizePath(filePath)
 	if err != nil {
 		return gitnote.RawFile{}, err

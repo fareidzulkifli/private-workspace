@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
@@ -34,7 +35,25 @@ const (
 	publicShareRateWindow = time.Minute
 	downloadMaxFiles      = 64
 	downloadMaxBytes      = 50 << 20
+
+	// publicCacheControl is sent on public share responses. It is private so
+	// shared caches (CDN/Nginx) never store shared notes, which keeps
+	// revocation effective; browsers may reuse a response for 60 seconds.
+	publicCacheControl = "private, max-age=60"
+
+	publicShareNotFound   = "Share not found"
+	publicFileNotFound    = "File not found"
+	publicShareLoadFailed = "Unable to load shared notes"
 )
+
+// validationError carries a message that is safe to return to the client.
+type validationError struct {
+	message string
+}
+
+func (e validationError) Error() string { return e.message }
+
+func invalidInput(message string) error { return validationError{message: message} }
 
 var (
 	htmlMediaTagPattern   = regexp.MustCompile(`(?is)<(?:img|video|audio|source)\b[^>]*>`)
@@ -148,7 +167,7 @@ func (r *Repository) UpdateGitNoteShare(ctx context.Context, id string, patch ma
 	if raw, ok := patch["pathPrefix"]; ok {
 		var value string
 		if err := json.Unmarshal(raw, &value); err != nil {
-			return GitNoteShare{}, err
+			return GitNoteShare{}, invalidInput("pathPrefix must be a string")
 		}
 		current.PathPrefix, err = cleanPrefix(value)
 		if err != nil {
@@ -160,7 +179,7 @@ func (r *Repository) UpdateGitNoteShare(ctx context.Context, id string, patch ma
 		if string(raw) != "null" {
 			var text string
 			if err := json.Unmarshal(raw, &text); err != nil {
-				return GitNoteShare{}, err
+				return GitNoteShare{}, invalidInput("title must be a string or null")
 			}
 			value = &text
 		}
@@ -171,7 +190,7 @@ func (r *Repository) UpdateGitNoteShare(ctx context.Context, id string, patch ma
 		if string(raw) != "null" {
 			var text string
 			if err := json.Unmarshal(raw, &text); err != nil {
-				return GitNoteShare{}, err
+				return GitNoteShare{}, invalidInput("expiresAt must be a string or null")
 			}
 			value = &text
 		}
@@ -183,7 +202,7 @@ func (r *Repository) UpdateGitNoteShare(ctx context.Context, id string, patch ma
 	if raw, ok := patch["revoked"]; ok {
 		var revoked bool
 		if err := json.Unmarshal(raw, &revoked); err != nil {
-			return GitNoteShare{}, err
+			return GitNoteShare{}, invalidInput("revoked must be a boolean")
 		}
 		if revoked {
 			now := shared.Now()
@@ -271,10 +290,13 @@ type Handler struct {
 	repo          *Repository
 	client        gitnote.Client
 	publicLimiter *security.RequestLimiter
+	logger        *log.Logger
 }
 
 type HandlerOptions struct {
 	PublicLimiter *security.RequestLimiter
+	// Logger receives server-side error details; defaults to log.Default().
+	Logger *log.Logger
 }
 
 func NewHandler(database *db.DB, client gitnote.Client) *Handler {
@@ -286,7 +308,18 @@ func NewHandlerWithOptions(database *db.DB, client gitnote.Client, opts HandlerO
 	if limiter == nil {
 		limiter = security.NewRequestLimiter(publicShareRateLimit, publicShareRateWindow)
 	}
-	return &Handler{repo: NewRepository(database), client: client, publicLimiter: limiter}
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+	return &Handler{repo: NewRepository(database), client: client, publicLimiter: limiter, logger: logger}
+}
+
+func (h *Handler) logf(r *http.Request, format string, args ...any) {
+	if h.logger == nil {
+		return
+	}
+	h.logger.Printf("share: request_id=%s "+format, append([]any{httputil.RequestID(r)}, args...)...)
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router) {
@@ -303,7 +336,7 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 func (h *Handler) ListGitNoteShares(w http.ResponseWriter, r *http.Request) {
 	shares, err := h.repo.ListGitNoteShares(r.Context())
 	if err != nil {
-		shared.WriteDBError(w, err)
+		h.writeShareError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, shares)
@@ -317,7 +350,7 @@ func (h *Handler) CreateGitNoteShare(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := h.repo.CreateGitNoteShare(r.Context(), req)
 	if err != nil {
-		httputil.WriteError(w, http.StatusBadRequest, err.Error())
+		h.writeShareError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusCreated, resp)
@@ -331,7 +364,7 @@ func (h *Handler) UpdateGitNoteShare(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.UpdateGitNoteShare(r.Context(), chi.URLParam(r, "id"), patch)
 	if err != nil {
-		writeShareError(w, r, err)
+		h.writeShareError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, share)
@@ -339,7 +372,7 @@ func (h *Handler) UpdateGitNoteShare(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) RevokeGitNoteShare(w http.ResponseWriter, r *http.Request) {
 	if err := h.repo.RevokeGitNoteShare(r.Context(), chi.URLParam(r, "id")); err != nil {
-		writeShareError(w, r, err)
+		h.writeShareError(w, r, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]bool{"success": true})
@@ -352,9 +385,10 @@ func (h *Handler) GetPublicShare(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.ActiveByToken(r.Context(), token)
 	if err != nil {
-		writePublicShareError(w, r, err)
+		h.writePublicShareError(w, r, err)
 		return
 	}
+	w.Header().Set("Cache-Control", publicCacheControl)
 	httputil.WriteJSON(w, http.StatusOK, share)
 }
 
@@ -365,19 +399,30 @@ func (h *Handler) PublicTree(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.ActiveByToken(r.Context(), token)
 	if err != nil {
-		writePublicShareError(w, r, err)
+		h.writePublicShareError(w, r, err)
 		return
 	}
 	if h.client == nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "GITHUB_PAT not configured")
+		h.logf(r, "public tree: GitHub client not configured")
+		httputil.WriteError(w, http.StatusInternalServerError, publicShareLoadFailed)
 		return
 	}
-	tree, err := h.client.Tree(r.Context())
+	tree, err := gitnote.FetchTree(r.Context(), h.client)
 	if err != nil {
-		httputil.WriteError(w, http.StatusInternalServerError, err.Error())
+		var httpErr gitnote.HTTPError
+		if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
+			httputil.WriteError(w, http.StatusNotFound, publicShareNotFound)
+			return
+		}
+		h.logf(r, "public tree failed: %v", err)
+		httputil.WriteError(w, http.StatusBadGateway, publicShareLoadFailed)
 		return
 	}
-	httputil.WriteJSON(w, http.StatusOK, map[string][]gitnote.TreeItem{"tree": gitnote.FilterTree(tree, share.PathPrefix)})
+	w.Header().Set("Cache-Control", publicCacheControl)
+	httputil.WriteJSON(w, http.StatusOK, gitnote.TreeResponse{
+		Tree:      gitnote.FilterTree(tree.Items, share.PathPrefix),
+		Truncated: tree.Truncated,
+	})
 }
 
 func (h *Handler) PublicRaw(w http.ResponseWriter, r *http.Request) {
@@ -387,7 +432,7 @@ func (h *Handler) PublicRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.ActiveByToken(r.Context(), token)
 	if err != nil {
-		writePublicShareError(w, r, err)
+		h.writePublicShareError(w, r, err)
 		return
 	}
 	filePath, err := gitnote.NormalizePath(r.URL.Query().Get("path"))
@@ -397,15 +442,16 @@ func (h *Handler) PublicRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	gitnote.SetRawSecurityHeaders(w)
 	if h.client == nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "GITHUB_PAT not configured")
+		h.logf(r, "public raw: GitHub client not configured")
+		httputil.WriteError(w, http.StatusInternalServerError, publicShareLoadFailed)
 		return
 	}
 	file, err := h.client.Raw(r.Context(), filePath)
 	if err != nil {
-		writePublicRawError(w, r, err)
+		h.writePublicRawError(w, r, err)
 		return
 	}
-	gitnote.WriteRaw(w, filePath, file)
+	gitnote.WriteRawWithCacheControl(w, filePath, file, publicCacheControl)
 }
 
 func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
@@ -415,7 +461,7 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	share, err := h.repo.ActiveByToken(r.Context(), token)
 	if err != nil {
-		writePublicShareError(w, r, err)
+		h.writePublicShareError(w, r, err)
 		return
 	}
 	filePathValue := r.URL.Query().Get("path")
@@ -428,12 +474,13 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.client == nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "GITHUB_PAT not configured")
+		h.logf(r, "public download: GitHub client not configured")
+		httputil.WriteError(w, http.StatusInternalServerError, publicShareLoadFailed)
 		return
 	}
 	file, err := h.client.Raw(r.Context(), filePath)
 	if err != nil {
-		writePublicRawError(w, r, err)
+		h.writePublicRawError(w, r, err)
 		return
 	}
 	if !isMarkdownPath(filePath) {
@@ -441,7 +488,7 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.writeMarkdownBundle(w, r, filePath, file.Body); err != nil {
-		writePublicRawError(w, r, err)
+		h.writePublicRawError(w, r, err)
 	}
 }
 
@@ -542,7 +589,7 @@ func (h *Handler) writeMarkdownBundle(w http.ResponseWriter, r *http.Request, ma
 	filename = safeDownloadFilename(filename + ".zip")
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
-	w.Header().Set("Cache-Control", "s-maxage=300, stale-while-revalidate=60")
+	w.Header().Set("Cache-Control", publicCacheControl)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.Bytes())
 	return nil
@@ -552,7 +599,7 @@ func writeAttachment(w http.ResponseWriter, filePath string, file gitnote.RawFil
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
 		"filename": safeDownloadFilename(path.Base(filePath)),
 	}))
-	gitnote.WriteRaw(w, filePath, file)
+	gitnote.WriteRawWithCacheControl(w, filePath, file, publicCacheControl)
 }
 
 func markdownDependencyPaths(markdownPath string, body []byte) []string {
@@ -769,9 +816,13 @@ type createRequest struct {
 func cleanPrefix(value string) (string, error) {
 	value = strings.Trim(strings.TrimSpace(value), "/")
 	if value == "" {
-		return "", errors.New("pathPrefix is required")
+		return "", invalidInput("pathPrefix is required")
 	}
-	return gitnote.NormalizePath(value)
+	normalized, err := gitnote.NormalizePath(value)
+	if err != nil {
+		return "", invalidInput("pathPrefix is invalid")
+	}
+	return normalized, nil
 }
 
 func newShareToken(title *string, pathPrefix string) (string, error) {
@@ -847,7 +898,7 @@ func parseExpiresAt(value *string) (*string, error) {
 	}
 	parsed, err := time.Parse(time.RFC3339, *value)
 	if err != nil {
-		return nil, errors.New("expiresAt must be an RFC3339 timestamp")
+		return nil, invalidInput("expiresAt must be an RFC3339 timestamp")
 	}
 	formatted := shared.FormatTime(parsed)
 	return &formatted, nil
@@ -889,12 +940,19 @@ func scanGitNoteShare(scanner interface {
 	return share, nil
 }
 
-func writeShareError(w http.ResponseWriter, r *http.Request, err error) {
+// writeShareError handles errors on authenticated share management routes.
+func (h *Handler) writeShareError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, shared.ErrNotFound) {
 		httputil.NotFound(w, r)
 		return
 	}
-	httputil.WriteError(w, http.StatusBadRequest, err.Error())
+	var invalid validationError
+	if errors.As(err, &invalid) {
+		httputil.WriteError(w, http.StatusBadRequest, invalid.message)
+		return
+	}
+	h.logf(r, "share management failed: %v", err)
+	httputil.WriteError(w, http.StatusInternalServerError, "Internal server error")
 }
 
 func (h *Handler) allowPublicShareRequest(w http.ResponseWriter, r *http.Request, token string) bool {
@@ -909,19 +967,32 @@ func (h *Handler) allowPublicShareRequest(w http.ResponseWriter, r *http.Request
 	return false
 }
 
-func writePublicShareError(w http.ResponseWriter, r *http.Request, err error) {
+// writePublicShareError handles share lookup errors for anonymous clients.
+// Details (DB errors etc.) are logged, never returned.
+func (h *Handler) writePublicShareError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, shared.ErrNotFound) {
-		httputil.NotFound(w, r)
+		httputil.WriteError(w, http.StatusNotFound, publicShareNotFound)
 		return
 	}
-	httputil.WriteError(w, http.StatusInternalServerError, err.Error())
+	h.logf(r, "public share lookup failed: %v", err)
+	httputil.WriteError(w, http.StatusInternalServerError, publicShareLoadFailed)
 }
 
-func writePublicRawError(w http.ResponseWriter, r *http.Request, err error) {
+// writePublicRawError handles file fetch errors for anonymous clients. GitHub
+// errors may include the repository owner/name, so only generic messages are
+// returned.
+func (h *Handler) writePublicRawError(w http.ResponseWriter, r *http.Request, err error) {
 	var httpErr gitnote.HTTPError
-	if errors.As(err, &httpErr) && httpErr.Status == http.StatusRequestEntityTooLarge {
-		httputil.WriteError(w, http.StatusRequestEntityTooLarge, "File too large")
-		return
+	if errors.As(err, &httpErr) {
+		switch httpErr.Status {
+		case http.StatusRequestEntityTooLarge:
+			httputil.WriteError(w, http.StatusRequestEntityTooLarge, "File too large")
+			return
+		case http.StatusNotFound:
+			httputil.WriteError(w, http.StatusNotFound, publicFileNotFound)
+			return
+		}
 	}
-	httputil.NotFound(w, r)
+	h.logf(r, "public file fetch failed: %v", err)
+	httputil.WriteError(w, http.StatusBadGateway, publicShareLoadFailed)
 }
