@@ -6560,6 +6560,9 @@ body:has(.gitnote-page) {
 .gitnote-viewer {
   flex: 1;
   overflow-y: auto;
+  /* Wide content scrolls inside its own box; the viewer itself never scrolls
+     sideways, so the header cannot be dragged off screen. */
+  overflow-x: hidden;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   display: flex;
@@ -6869,10 +6872,13 @@ body:has(.gitnote-page) {
 /* ── DOCX Renderer ── */
 .gn-docx-body {
   max-width: 860px;
+  min-width: 0;
   color: var(--gn-text);
   font-size: 15px;
   line-height: 1.75;
+  overflow-wrap: anywhere;
 }
+.gn-docx-body img { max-width: 100%; height: auto; }
 .gn-docx-body h1,
 .gn-docx-body h2,
 .gn-docx-body h3,
@@ -6896,10 +6902,15 @@ body:has(.gitnote-page) {
 .gn-docx-body ol { margin: 0.5em 0 0.85em 1.5em; padding: 0; }
 .gn-docx-body li { margin: 0.25em 0; line-height: 1.65; }
 .gn-docx-body table {
-  width: 100%;
+  display: block;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  width: max-content;
+  max-width: 100%;
   border-collapse: collapse;
   margin: 1em 0;
   font-size: 14px;
+  overflow-wrap: normal;
 }
 .gn-docx-body th,
 .gn-docx-body td {
