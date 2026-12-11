@@ -6324,6 +6324,7 @@ select.is-invalid {
   flex-direction: column;
   flex: 1;
   height: 100vh;
+  height: 100dvh;
   min-height: 0;
   overflow: hidden;
   background: var(--gn-bg);
@@ -6333,12 +6334,23 @@ select.is-invalid {
 
 /* ── Constrain the app shell to 100vh when gitnote is active ── */
 /* Prevents body-level scroll that would make both panels scroll together */
+/* 100dvh tracks the visible viewport on mobile, where 100vh is taller than the
+   screen while the browser toolbar is shown and lets the whole page scroll,
+   carrying the GitNote header away with the content. */
+html:has(.gitnote-page),
+body:has(.gitnote-page) {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 .app-container:has(.gitnote-page) {
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 .app-container:has(.gitnote-page) .sidebar {
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 .app-container:has(.gitnote-page) .main-content {
@@ -6548,6 +6560,8 @@ select.is-invalid {
 .gitnote-viewer {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -6995,6 +7009,7 @@ select.is-invalid {
     right: 0;
     left: auto;
     height: calc(100vh - 44px);
+    height: calc(100dvh - 44px);
     z-index: 1001;
     transform: translateX(100%);
     transition: transform 0.22s ease;
@@ -7006,7 +7021,7 @@ select.is-invalid {
   .gitnote-viewer-header { padding: 0 16px; }
   .share-theme-btn { display: none; }
   .gitnote-viewer-content { padding: 24px 20px; }
-  .gitnote-pdf-frame { height: calc(100vh - 88px); }
+  .gitnote-pdf-frame { height: calc(100vh - 88px); height: calc(100dvh - 88px); }
 
   /* Show only filename in breadcrumb on mobile */
   .gn-breadcrumb-seg,
